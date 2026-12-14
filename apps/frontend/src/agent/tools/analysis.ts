@@ -27,9 +27,9 @@ export function createAnalysisTools(deps: ToolRuntimeDeps): AgentTool[] {
     description: '语音转文字生成 SRT 字幕。优先使用设置中已启用的语音识别(ASR)服务，未配置时回退 LLM 全模态。无参数。生成后可作为后续工具的字幕依据。',
     parameters: { type: 'object', properties: {} },
     handler: async (_args, signal) => {
-      // 优先使用设置中启用的语音识别服务
-      const asrSrt = await transcribeViaRecognitionConfig(deps.videoPath, signal);
-      const srt = asrSrt ?? (await deps.generateSrt(deps.videoPath, signal));
+      const srt = deps.srtText?.trim()
+        ? deps.srtText
+        : (await transcribeViaRecognitionConfig(deps.videoPath, signal)) ?? (await deps.generateSrt(deps.videoPath, signal));
       deps.srtText = srt;
       const cues = parseSrtCues(srt);
       return JSON.stringify({
@@ -61,6 +61,7 @@ export function createAnalysisTools(deps: ToolRuntimeDeps): AgentTool[] {
       const threshold = (1 - sensitivity).toFixed(4);
       const result = await window.viewPoint.ffmpegExecute({
         args: ['-i', deps.videoPath, '-filter:v', `select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'],
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const timestamps = extractSceneTimestamps(result.stderr);
       // 切换点 → 场景区间列表
@@ -101,6 +102,7 @@ export function createAnalysisTools(deps: ToolRuntimeDeps): AgentTool[] {
       const noise = num(args, 'noiseTolerance', -30);
       const result = await window.viewPoint.ffmpegExecute({
         args: ['-i', deps.videoPath, '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const segments = extractSilenceSegments(result.stderr);
       const silences = segments.map((s) => ({

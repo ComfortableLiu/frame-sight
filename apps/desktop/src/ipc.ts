@@ -27,6 +27,7 @@ export function registerAllIpcHandlers(deps: IpcDeps): void {
   // ── Agent 专用 ──
 
   ipcMain.handle('vp:ffmpegExecute', (_e, args) => videoService.executeFfmpeg(args));
+  ipcMain.handle('vp:ffmpegCancel', (_e, runId: string) => ({ success: videoService.cancelFfmpeg(runId) }));
 
   ipcMain.handle('vp:writeTempFile', (_e, payload: { filePath: string; content: string }) => {
     try {
@@ -116,31 +117,39 @@ export function registerAllIpcHandlers(deps: IpcDeps): void {
 
   // ── 报告缓存 / 临时文件 ──
 
-  ipcMain.handle('vp:getReportCache', (_e, payload: { filePath: string; size: number }) =>
-    reportCacheService.get(payload.filePath, payload.size),
+  ipcMain.handle('vp:getReportCache', (_e, payload: { filePath: string; size: number; sessionId?: string }) =>
+    reportCacheService.get(payload.filePath, payload.size, payload.sessionId),
   );
-  ipcMain.handle('vp:saveReportCache', (_e, payload: { filePath: string; size: number; srt: string; report: string }) => {
+  ipcMain.handle('vp:saveReportCache', (_e, payload: { filePath: string; size: number; srt: string; report: string; sessionId?: string }) => {
     try {
-      reportCacheService.save(payload.filePath, payload.size, payload.srt, payload.report);
+      reportCacheService.save(payload.filePath, payload.size, payload.srt, payload.report, payload.sessionId);
       return { success: true };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
-  ipcMain.handle('vp:getSrtCache', (_e, payload: { filePath: string; size: number }) =>
-    reportCacheService.getSrt(payload.filePath, payload.size),
+  ipcMain.handle('vp:getSrtCache', (_e, payload: { filePath: string; size: number; sessionId?: string }) =>
+    reportCacheService.getSrt(payload.filePath, payload.size, payload.sessionId),
   );
-  ipcMain.handle('vp:saveSrtCache', (_e, payload: { filePath: string; size: number; srt: string }) => {
+  ipcMain.handle('vp:saveSrtCache', (_e, payload: { filePath: string; size: number; srt: string; sessionId?: string }) => {
     try {
-      reportCacheService.saveSrt(payload.filePath, payload.size, payload.srt);
+      reportCacheService.saveSrt(payload.filePath, payload.size, payload.srt, payload.sessionId);
       return { success: true };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
-  ipcMain.handle('vp:clearReportCache', (_e, payload: { filePath: string; size: number }) => {
+  ipcMain.handle('vp:clearReportCache', (_e, payload: { filePath: string; size: number; sessionId?: string }) => {
     try {
-      reportCacheService.remove(payload.filePath, payload.size);
+      reportCacheService.remove(payload.filePath, payload.size, payload.sessionId);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle('vp:clearStructuredReportCache', (_e, payload: { filePath: string; size: number; sessionId?: string }) => {
+    try {
+      reportCacheService.removeReport(payload.filePath, payload.size, payload.sessionId);
       return { success: true };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
@@ -163,11 +172,11 @@ export function registerAllIpcHandlers(deps: IpcDeps): void {
     try {
       const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
       const res = await dialog.showOpenDialog(win ?? ({} as never), {
-        properties: ['openFile'],
+        properties: ['openFile', 'multiSelections'],
         filters: [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'flv'] }],
       });
       if (res.canceled || !res.filePaths.length) return { canceled: true };
-      return { canceled: false, filePath: res.filePaths[0] };
+      return { canceled: false, filePath: res.filePaths[0], filePaths: res.filePaths };
     } catch (err) {
       return { canceled: true, error: err instanceof Error ? err.message : String(err) };
     }

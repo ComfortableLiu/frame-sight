@@ -8,9 +8,20 @@ export const SCRIPT_MAX_TOKENS_PER_ROUND = 60000;
 export const SCRIPT_MAX_CONTINUATION_ROUNDS = 48;
 export const MAX_GOLDEN_HOOK_ZERO_START_RETRY_COUNT = 5;
 export const MAX_SEGMENT_TIMESTAMP_RETRY_COUNT = 10;
+export const SRT_TRANSCRIBE_MAX_TOKENS = 20000;
+export const SRT_MAX_CONTINUATION_ROUNDS = 8;
 
 export function embedTextForPrompt(raw: string): string {
   return String(raw ?? '').replace(/\\/g, '\\\\').replace(/\r\n/g, '\n');
+}
+
+/** 用户/模型提供的单行文本嵌入 prompt 时去除引号、换行与反斜杠，避免破坏 prompt 结构（对齐 VP-P:288-295）。 */
+export function escapeForPrompt(s: string): string {
+  return String(s ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, ' ')
+    .trim();
 }
 
 export function charsPerSecondFromVoiceSpeed(rate: number): number {
@@ -59,7 +70,7 @@ export const STRUCTURED_REPORT_PROMPT_TEMPLATE = `# Role
 - **TOTAL_VIDEO_DURATION**（原片可播放总时长）= **{{TOTAL_VIDEO_DURATION}}**。
 - CSV 中「start_end_sec」列：每条记录的时间区间须落在 **0 秒 至 原片总秒数** 之内；区间结束不得晚于上述总时长；不得编造超出片长的镜头。
 - 若上值为「未知」，则须以你从视频中判定的实际片尾为准确定总秒数，并仍遵守上述边界；全片须从起点连续覆盖至实际结束，勿遗漏片尾。
-
+{{CHUNK_RANGE_NOTE}}
 # 约定限制
 - 画面描述必须精确到能直接按时间戳剪出对应镜头，禁止“随后/接着/过了一会儿”等模糊表述。
 - 重要程度：10=核心剧情转折点；8-9=关键情节；6-7=次要情节；3-5=过渡镜头；1-2=空镜/无叙事信息。
@@ -84,9 +95,24 @@ export const STRUCTURED_REPORT_PROMPT_TEMPLATE = `# Role
 - 只输出报告正文，不要 Markdown 标题、不要代码块、不要前言后语。
 - 全程描述必须是中文，严禁使用其他语言`;
 
-export function buildStructuredReportPromptText(totalVideoDurationSeconds?: number | null): string {
+export function buildStructuredReportPromptText(
+  totalVideoDurationSeconds?: number | null,
+  chunkRange?: { startSec: number; endSec: number },
+): string {
   const bound = formatTotalVideoDurationForPrompt(totalVideoDurationSeconds);
-  return STRUCTURED_REPORT_PROMPT_TEMPLATE.replace(/\{\{TOTAL_VIDEO_DURATION\}\}/g, bound);
+  // 分段拉片：告知模型本段在原片中的位置，时间戳必须输出原片绝对时间
+  const chunkNote = chunkRange
+    ? `
+# 本段视频与原片的时间对应（重要，优先级高于其他时间规则）
+- 你看到的视频是 **原片第 ${formatPromptDecimal(chunkRange.startSec)} 秒 到第 ${formatPromptDecimal(chunkRange.endSec)} 秒**（原片绝对时间 ${formatTotalVideoDurationForPrompt(chunkRange.startSec)} ~ ${formatTotalVideoDurationForPrompt(chunkRange.endSec)}）的截取片段。
+- 本段视频内部的 00:00 对应原片第 ${formatPromptDecimal(chunkRange.startSec)} 秒。
+- 「时间段」列必须输出 **原片绝对时间**：在你观察到的片内时间基础上加上 ${formatPromptDecimal(chunkRange.startSec)} 秒偏移，且全部落在上述区间内。
+`
+    : '';
+  return STRUCTURED_REPORT_PROMPT_TEMPLATE.replace(/\{\{TOTAL_VIDEO_DURATION\}\}/g, bound).replace(
+    '{{CHUNK_RANGE_NOTE}}',
+    chunkNote,
+  );
 }
 
 export const GOLDEN_HOOK_FROM_REPORT_PROMPT_TEMPLATE = `# Role
@@ -120,9 +146,10 @@ export const GOLDEN_HOOK_FROM_REPORT_PROMPT_TEMPLATE = `# Role
     "value_type": "抓眼钩子 | 解说",
     "voiceover_count": x,
     "calculated_duration": xx.xx,
-    "video_timestamp": {"start": "xx:xx:xx.xxx", "end": "xx:xx:xx.xxx"},
+    "video_timestamp": {"start": "xx:xx:xx.xxx", "end": "xx:xx:xx.xxx"}, // 原剧片段时间，其中 end = start + calculated_duration + 0.5
     "description": "xxxxx"
-  }
+  },
+  ……
 ]
 
 # 《结构化报告》Input Start
@@ -176,6 +203,9 @@ ${srtSection}`;
 
 export const SCRIPT_CONTINUATION_USER_TEXT = `【执行要求】请继续保持深度思考（deep thinking）。上文因长度限制被截断。请从上一段「最后一个字符」起接续输出，补全剩余 JSON：不要重复已出现的任何字符或片段，不要输出 Markdown 或说明文字，只输出接续部分，使「上文 + 本轮输出」拼接后为完整合法的 JSON 数组（最外层 [] 及所有括号闭合）。`;
 
+/** 未开启深度思考的模型使用的续写文案：去掉「保持深度思考」表述，与实际请求参数对齐。 */
+export const SCRIPT_CONTINUATION_USER_TEXT_NO_THINKING = `【执行要求】上文因长度限制被截断。请从上一段「最后一个字符」起接续输出，补全剩余 JSON：不要重复已出现的任何字符或片段，不要输出 Markdown 或说明文字，只输出接续部分，使「上文 + 本轮输出」拼接后为完整合法的 JSON 数组（最外层 [] 及所有括号闭合）。`;
+
 export const SRT_TRANSCRIBE_PROMPT = `请仅根据输入音频输出 JSON 结构的逐段转写与声音要素分析结果。
 硬性要求：
 1) 仅输出纯文本，不要 Markdown、不要代码块、不要解释。
@@ -211,6 +241,8 @@ export const SRT_TRANSCRIBE_PROMPT = `请仅根据输入音频输出 JSON 结构
 ]
 
 你是音频分析师，不是台词抄写师，所以严禁输出 SRT。`;
+
+export const SRT_TRANSCRIBE_CONTINUATION_USER_TEXT = `上文因长度限制被截断。请从上一段「最后一个字符」起接续输出，补全剩余 JSON：不要重复已出现的任何字符，不要输出 Markdown 或说明文字，使「上文 + 本轮输出」拼接后为完整合法的 JSON 数组；后续条目的 s 时间戳继续按整段音频的绝对时间单调递增输出。`;
 
 export function buildStep7AdPrompt(
   adVideos: Array<{ name: string; description?: string }>,
@@ -253,7 +285,7 @@ Workflow
 4. 确认时间：锁定该语句的 \`结束毫秒\`，计算出最佳剪辑插入点。
 
 Output Format (Strict JSON)
-不要输出 Markdown 标记，严格输出 JSON 对象。
+不要输出 Markdown 标记，严格输出 JSON 对象。insertion_timestamp_sec 为以秒为单位的数字（支持小数）。
 {
   "total_duration_ms": 0,
   "insertion_logic": {
@@ -262,7 +294,7 @@ Output Format (Strict JSON)
     "rationale": "选择该点和广告的理由（简述）"
   },
   "clip_data": {
-    "insertion_timestamp_ms": "MM:SS,000",
+    "insertion_timestamp_sec": 95.5,
     "ad_transition_script": "结合上下文的过渡话术",
     "ad_core_script": "核心广告词"
   }
@@ -330,7 +362,7 @@ export function buildSegmentPartPrompt(params: {
     : '';
   const analysisBody = embedTextForPrompt(plotAnalysisJson.trim());
   const totalVideoDurationText = formatTotalVideoDurationForPrompt(totalVideoDurationSeconds);
-  const scopeFinal = mediaContentScope?.trim() || '全片';
+  const scopeFinal = escapeForPrompt(mediaContentScope?.trim() || '') || '由模型自行决定（可不填）';
   const charPerSecStr = formatPromptDecimal(charsPerSecondFromVoiceSpeed(voiceSpeed), 4);
   const budget = segmentBudgetSeconds;
   const fixedContentTitle = plotContentTitle || '';
@@ -339,9 +371,9 @@ export function buildSegmentPartPrompt(params: {
 
 ## Task（仅写当前这一段 → 合并为一个 Part）
 你正在为 **第 ${segmentIndex} / ${totalSegments} 段** 剧情撰写解说脚本正文。**本剧情只对应一个 Part**：输出数组长度必须为 1，且该 Part 内 \`main_body\` 覆盖本剧情全部内容，**不要**把本剧情拆成多个 Part。
-- 当前片段标题：${segment.title}
-- 当前片段梗概：${segment.summary}
-- 与《结构化报告》对应提示：${segment.report_time_hint || '见报告时间轴'}
+- 当前片段标题：${escapeForPrompt(segment.title)}
+- 当前片段梗概：${escapeForPrompt(segment.summary)}
+- 与《结构化报告》对应提示：${escapeForPrompt(segment.report_time_hint || '见报告时间轴')}
 - **content_title 规则**：
   - 本步骤不创作标题，content_title 由前置「剧情拆解」步骤统一给出。
   - 当前固定值：${fixedContentTitle || '（未提供时留空字符串）'}。
@@ -351,6 +383,8 @@ export function buildSegmentPartPrompt(params: {
 
 ## 《结构化报告》（事实与时间轴来源）
 ${reportBody}
+
+## 台词与时间轴
 ${srtSection}
 
 ## 剧情结构分析（前置步骤输出，须一致）
@@ -375,15 +409,15 @@ ${analysisBody}
 
 ## Core Logic
 1. 只依据《结构化报告》中与当前片段相关的时间轴与画面，**不要**写其它剧情片段的内容。
-2. \`main_body\` 内 commentary / original_clip 交替推进；时间戳在整片范围内单调推进，**禁止**与本段之前已写内容时间重叠。
-3. 本 Part 内所有条目的 \`calculated_duration\` **之和**应接近 **[SEGMENT_BUDGET_SEC]**（${budget}s）。
+2. \`main_body\` 内 commentary / original_clip 交替推进；时间戳在整片范围内单调推进，**禁止**与本段之前已写内容时间重叠（若前面段已覆盖某时间，本段从其后接续）。
+3. 本 Part 内所有条目的 \`calculated_duration\` **之和**应接近 **[SEGMENT_BUDGET_SEC]**（${budget}s），**不要**按 [FULL_SCRIPT_TOTAL_BUDGET_SEC]（180s）填本段。
 4. ${isLastSegment ? '本段为最后一段：若需要可对全片作简短收束，`optional_ending` 可非 null；否则可 null。' : '本段不是最后一段：`optional_ending` 必须为 null。'}
 5. original_clip长度最长不得超过15秒
 
 ${scriptItemAndVideoTimestampSpec(`所有 video_timestamp 的 start 与 end 须落在原片总时长 ${totalVideoDurationText}（[TOTAL_VIDEO_DURATION]）内，从 00:00 起算；与本段剧情对应的《结构化报告》时间轴一致，且在整片时间线上单调推进、勿与已写前段重叠。`)}
 
 ## Output Format (Strict JSON)
-只输出 **一个** Part，外层为 **JSON 数组**（**数组长度必须为 1**）。
+只输出 **一个** Part，外层为 **JSON 数组**（**数组长度必须为 1**）。同一剧情不得拆成多个 Part；若内容较多，全部放入 **唯一** 该 Part 的 \`main_body\` 中。
 [
   {
     "part_number": ${segmentIndex},
@@ -396,7 +430,10 @@ ${scriptItemAndVideoTimestampSpec(`所有 video_timestamp 的 start 与 end 须�
         "value_type": "...",
         "voiceover_count": 0,
         "calculated_duration": 0.0,
-        "video_timestamp": { "start": "HH:MM:SS.mmm", "end": "HH:MM:SS.mmm" },
+        "video_timestamp": {
+          "start": "HH:MM:SS.mmm",
+          "end": "HH:MM:SS.mmm" // 时间 ＞ start + 3s，若为 commentary，则值为 start + calculated_duration +0.5s
+        },
         "description": "..."
       }
     ],
@@ -433,7 +470,7 @@ export function buildScriptPromptText(params: {
     ? `\n## SRT 补充上下文（强烈优先用于台词与时间对齐）\n${srtBody}\n`
     : '';
   const totalVideoDurationText = formatTotalVideoDurationForPrompt(params.totalVideoDurationSeconds);
-  const scopeFinal = params.mediaContentScope?.trim() || '全片';
+  const scopeFinal = escapeForPrompt(params.mediaContentScope?.trim() || '') || '由模型自行决定（可不填）';
   const charPerSecStr = formatPromptDecimal(charsPerSecondFromVoiceSpeed(params.voiceSpeed), 4);
   return `# Role: 顶流短视频影视解说导演
 
@@ -463,6 +500,27 @@ ${srtSection}
 
 ${scriptItemAndVideoTimestampSpec(`所有 video_timestamp 的 start 与 end 均须从 00:00 起算且不晚于原片总时长 ${totalVideoDurationText}（即 [TOTAL_VIDEO_DURATION]），并与《结构化报告》中对应时间一致。`)}
 
+## JSON Schema 示例:
+[
+  {
+    "part_number": 1,
+    "part_title": "...",
+    "content_title": "...",
+    "main_body": [
+      {
+        "type": "commentary",
+        "voiceover": "...",
+        "value_type": "...",
+        "voiceover_count": 0,
+        "calculated_duration": 0.0,
+        "video_timestamp": { "start": "HH:MM:SS.mmm", "end": "HH:MM:SS.mmm" },
+        "description": "..."
+      }
+    ],
+    "optional_ending": null
+  }
+]
+
 ## Constraints:
 1. 严禁 \`video_timestamp\` 超出 \`[TOTAL_VIDEO_DURATION]\`（${totalVideoDurationText}）所允许的原片时间范围。
 2. 纯净输出 JSON，不要 Markdown 代码块外文字。
@@ -470,5 +528,8 @@ ${scriptItemAndVideoTimestampSpec(`所有 video_timestamp 的 start 与 end 均�
 4. 视频片段时间轴与《结构化报告》一致。
 
 ## Action:
-请仅依据《结构化报告》生成 JSON。`.trim();
+请仅依据《结构化报告》生成 JSON。
+当前 [TOTAL_VIDEO_DURATION] = [${totalVideoDurationText}]；
+当前 [MAX_CLIP_DURATION] = [10s]；
+开始执行。`.trim();
 }

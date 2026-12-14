@@ -1,6 +1,7 @@
 import { createSlice, createSelector, type PayloadAction } from '@reduxjs/toolkit';
 import type { AgentTaskState } from '../agent/types.js';
 import type { DynamicScriptAudit } from '../agent/types.js';
+import { createInitialTaskState } from '../agent/taskStateMachine.js';
 import { INITIAL_AGENT_CHAT_MODEL } from '../utils/llmModels.js';
 import { normalizeLlmModelId } from '../utils/modelChatEndpoint.js';
 
@@ -33,6 +34,8 @@ export interface AgentChatMessage {
   toolCallName?: string;
   toolCallArgs?: Record<string, unknown>;
   toolCallResult?: ToolCallResultSnapshot;
+  /** 标识一次用户请求及其阶段/工具消息，用于主动停止时整轮取消 */
+  runId?: string;
 }
 
 export interface AgentChatSession {
@@ -46,6 +49,8 @@ export interface AgentChatSession {
   isRunning?: boolean;
   /** 关联视频路径快照 */
   videoPath?: string;
+  /** 关联视频时长，旧缓存缺省时重新探测 */
+  videoDurationSeconds?: number | null;
   /** 任务状态机 */
   taskState?: AgentTaskState;
 }
@@ -89,6 +94,26 @@ const flowSlice = createSlice({
         session.updatedAt = Date.now();
       }
     },
+    setAgentSessionVideo(
+      state,
+      action: PayloadAction<{ sessionId: string; videoPath: string; videoDurationSeconds: number | null }>,
+    ) {
+      const session = state.agentSessions[action.payload.sessionId];
+      if (session) {
+        session.videoPath = action.payload.videoPath;
+        session.videoDurationSeconds = action.payload.videoDurationSeconds;
+        session.updatedAt = Date.now();
+      }
+    },
+    clearAgentSessionMessages(state, action: PayloadAction<{ sessionId: string }>) {
+      const session = state.agentSessions[action.payload.sessionId];
+      if (session) {
+        session.messages = [];
+        session.taskState = createInitialTaskState();
+        session.isRunning = false;
+        session.updatedAt = Date.now();
+      }
+    },
     removeAgentSession(state, action: PayloadAction<string>) {
       delete state.agentSessions[action.payload];
       if (state.agentCurrentSessionId === action.payload) {
@@ -119,10 +144,13 @@ const flowSlice = createSlice({
           incoming?.llmSettings && typeof incoming.llmSettings === 'object'
             ? incoming.llmSettings
             : initialState.llmSettings;
-        state.agentSessions =
+        const restoredSessions =
           incoming?.agentSessions && typeof incoming.agentSessions === 'object' && !Array.isArray(incoming.agentSessions)
             ? incoming.agentSessions
             : {};
+        state.agentSessions = Object.fromEntries(
+          Object.entries(restoredSessions).map(([id, session]) => [id, { ...session, isRunning: false }]),
+        );
         state.agentCurrentSessionId =
           typeof incoming?.agentCurrentSessionId === 'string'
             ? incoming.agentCurrentSessionId
@@ -141,6 +169,8 @@ export const {
   setAgentCurrentSessionId,
   upsertAgentSession,
   setAgentSessionRunning,
+  setAgentSessionVideo,
+  clearAgentSessionMessages,
   removeAgentSession,
   renameAgentSession,
   setAgentChatModel,
@@ -176,4 +206,23 @@ export function generateOutputDir(now: Date = new Date()): string {
   const d = String(now.getDate()).padStart(2, '0');
   const rand = Math.random().toString(36).slice(2, 8);
   return `${y}-${m}-${d}_agent_${rand}`;
+}
+
+export function createAgentSession(input?: {
+  videoPath?: string;
+  videoDurationSeconds?: number | null;
+}): AgentChatSession {
+  const now = Date.now();
+  return {
+    id: `s_${now}_${Math.random().toString(36).slice(2, 8)}`,
+    title: '新会话',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    outputDir: generateOutputDir(new Date(now)),
+    isRunning: false,
+    videoPath: input?.videoPath || undefined,
+    videoDurationSeconds: input?.videoDurationSeconds ?? null,
+    taskState: createInitialTaskState(),
+  };
 }

@@ -7,6 +7,8 @@ export interface FfmpegExecuteArgs {
   args: string[];
   /** 工作目录（可选） */
   cwd?: string;
+  /** Agent 会话执行 ID，用于取消对应进程 */
+  runId?: string;
 }
 
 export interface FfmpegExecuteResult {
@@ -15,6 +17,7 @@ export interface FfmpegExecuteResult {
   stderr: string;
   exitCode: number | null;
   outputPath?: string;
+  cancelled?: boolean;
 }
 
 export interface PreparedSource {
@@ -29,11 +32,13 @@ export interface ClipSegmentArgs {
   endMs: number;
   outputPath: string;
   originalClipVolume?: number;
+  runId?: string;
 }
 
 export interface ComposePartVideoArgs {
   segments: Array<{ clipPath: string; startMs: number; endMs: number }>;
   outputPath: string;
+  runId?: string;
 }
 
 export interface VideoInfo {
@@ -97,6 +102,7 @@ export interface DynamicToolDescriptor {
 export interface ViewPointApi {
   // ── Agent 专用 ──
   ffmpegExecute: (args: FfmpegExecuteArgs) => Promise<FfmpegExecuteResult>;
+  ffmpegCancel: (runId: string) => Promise<{ success: boolean }>;
   writeTempFile: (payload: { filePath: string; content: string }) => Promise<{ success: boolean; error?: string }>;
   ensureAgentOutputDir: (payload: { dirName: string }) => Promise<{ absPath: string }>;
   deleteAgentOutputDir: (payload: { absPath: string }) => Promise<{ success: boolean; error?: string }>;
@@ -111,17 +117,18 @@ export interface ViewPointApi {
   testStorageConnection: (config: StorageConfig) => Promise<{ success: boolean; message: string; modelCount?: number }>;
 
   // ── 报告缓存 / 临时文件 ──
-  getReportCache: (payload: { filePath: string; size: number }) => Promise<{ hit: boolean; srt?: string; report?: string; createdAt?: number }>;
-  saveReportCache: (payload: { filePath: string; size: number; srt: string; report: string }) => Promise<{ success: boolean; error?: string }>;
-  getSrtCache: (payload: { filePath: string; size: number }) => Promise<{ hit: boolean; srt?: string }>;
-  saveSrtCache: (payload: { filePath: string; size: number; srt: string }) => Promise<{ success: boolean; error?: string }>;
-  clearReportCache: (payload: { filePath: string; size: number }) => Promise<{ success: boolean; error?: string }>;
+  getReportCache: (payload: { filePath: string; size: number; sessionId?: string }) => Promise<{ hit: boolean; srt?: string; report?: string; createdAt?: number }>;
+  saveReportCache: (payload: { filePath: string; size: number; srt: string; report: string; sessionId?: string }) => Promise<{ success: boolean; error?: string }>;
+  getSrtCache: (payload: { filePath: string; size: number; sessionId?: string }) => Promise<{ hit: boolean; srt?: string }>;
+  saveSrtCache: (payload: { filePath: string; size: number; srt: string; sessionId?: string }) => Promise<{ success: boolean; error?: string }>;
+  clearReportCache: (payload: { filePath: string; size: number; sessionId?: string }) => Promise<{ success: boolean; error?: string }>;
+  clearStructuredReportCache: (payload: { filePath: string; size: number; sessionId?: string }) => Promise<{ success: boolean; error?: string }>;
   deleteFile: (payload: { filePath: string }) => Promise<{ success: boolean; error?: string }>;
 
   // ── 通用 ──
   getConfig: () => Promise<Record<string, ModelEnginesLegacyEntry>>;
-  pickVideoFile: () => Promise<{ canceled: boolean; filePath?: string }>;
-  prepareSource: (source: { filePath: string }) => Promise<PreparedSource>;
+  pickVideoFile: () => Promise<{ canceled: boolean; filePath?: string; filePaths?: string[] }>;
+  prepareSource: (source: { filePath: string; runId?: string }) => Promise<PreparedSource>;
   clipSegment: (args: ClipSegmentArgs) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
   composePartVideo: (args: ComposePartVideoArgs) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
   getMediaDuration: (filePath: string) => Promise<number | null>;
@@ -197,6 +204,11 @@ export interface ViewPointApi {
     bitrateKbps: number;
   }) => Promise<{ outputPath: string }>;
   changeAudioSpeed: (args: { inputPath: string; speed: number; outputPath: string }) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
+  writeStep1Artifact: (args: { preparedId: string; name: string; content: string }) => Promise<{ path: string }>;
+  listStep1Artifacts: (args: { preparedId: string }) => Promise<{
+    items: Array<{ name: string; path: string; size: number; mtimeMs: number }>;
+  }>;
+  readStep1Artifact: (args: { preparedId: string; name: string }) => Promise<{ content: string }>;
   composePartVideoEx: (args: {
     preparedId: string;
     partNumber: number | string;
@@ -244,7 +256,7 @@ export interface ViewPointApi {
   adVideosAdd: (payload: { name: string; description: string; filePath: string }) => Promise<{ ok: boolean; id?: string }>;
   adVideosUpdate: (payload: { id: string; name: string; description: string }) => Promise<{ ok: boolean }>;
   adVideosDelete: (id: string) => Promise<{ ok: boolean }>;
-  listCustomFonts: () => Promise<{ items: Array<{ id: string; alias: string; filePath: string; previewUrl: string }> }>;
+  listCustomFonts: () => Promise<{ items: Array<{ id: string; alias: string; filePath: string; previewUrl?: string }> }>;
   generateVoice: (args: {
     preparedId: string;
     partNumber: number | string;

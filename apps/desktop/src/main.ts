@@ -6,6 +6,8 @@ import { registerCommentaryIpcHandlers } from './commentary-ipc.js';
 import {
   registerLocalMediaProtocol,
   handleLocalMediaProtocol,
+  rebuildLocalMediaFromDisk,
+  loadLocalMediaRegistry,
 } from './local-media-protocol.js';
 import { AgentScriptToolService } from './agent-script-tool.service.js';
 
@@ -42,6 +44,10 @@ app.whenReady().then(() => {
   handleLocalMediaProtocol();
 
   const mediaRoot = path.join(app.getPath('userData'), 'media');
+  // 重启后重建 local-media token 映射，恢复前端持久化的预览 URL
+  rebuildLocalMediaFromDisk(mediaRoot);
+  // 回放 mediaRoot 之外的持久化注册项（advideo/bgm/image 等用户任意路径）
+  loadLocalMediaRegistry(mediaRoot, path.join(app.getPath('userData'), 'local-media-registry.json'));
   const scriptService = new AgentScriptToolService(
     path.join(mediaRoot, 'agent-outputs'),
   );

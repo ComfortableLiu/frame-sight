@@ -18,6 +18,7 @@ export interface ModelPlatform {
   name: string;
   apiBase: string;
   apiKey: string;
+  provider?: 'openai' | 'anthropic';
   models: string[];
   selectedModels: string[];
   contextWindows: Record<string, number>;
@@ -37,6 +38,40 @@ export interface LegacyModelEngineEntry {
   modelApiBase: string;
   modelApiKey: string;
   modelNames: string[];
+}
+
+function reconcilePlatformModels(platform: ModelPlatform, models: string[]): ModelPlatform {
+  const available = new Set(models);
+  return {
+    ...platform,
+    models,
+    selectedModels: (platform.selectedModels ?? []).filter((model) => available.has(model)),
+    contextWindows: Object.fromEntries(
+      Object.entries(platform.contextWindows ?? {}).filter(([model]) => available.has(model)),
+    ),
+    modelSettings: platform.modelSettings
+      ? Object.fromEntries(Object.entries(platform.modelSettings).filter(([model]) => available.has(model)))
+      : undefined,
+  };
+}
+
+function isModelRefAvailable(ref: string, config: ModelConfig): boolean {
+  const separator = ref.indexOf('::');
+  if (separator <= 0) return false;
+  const platformName = ref.slice(0, separator).trim();
+  const modelName = ref.slice(separator + 2).trim();
+  return config.platforms.some((platform) => platform.name === platformName && platform.models.includes(modelName));
+}
+
+function modelListHeaders(platform: Pick<ModelPlatform, 'apiBase' | 'apiKey' | 'provider'>): Record<string, string> {
+  const provider = platform.provider ?? (platform.apiBase.includes('anthropic.com') ? 'anthropic' : 'openai');
+  if (provider === 'anthropic') {
+    return {
+      'x-api-key': platform.apiKey,
+      'anthropic-version': '2023-06-01',
+    };
+  }
+  return { Authorization: `Bearer ${platform.apiKey}` };
 }
 
 const STORE_KEY = 'model-config';
@@ -74,6 +109,7 @@ export class ModelConfigService {
       name: platform.name,
       apiBase: platform.apiBase ?? '',
       apiKey: platform.apiKey ?? '',
+      provider: platform.provider ?? existing?.provider ?? ((platform.apiBase ?? '').includes('anthropic.com') ? 'anthropic' : 'openai'),
       models: platform.models ?? [],
       selectedModels: platform.selectedModels ?? [],
       contextWindows: platform.contextWindows ?? {},
@@ -109,7 +145,7 @@ export class ModelConfigService {
     if (!platform) throw new Error('平台不存在');
     const url = joinUrl(platform.apiBase, '/models');
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${platform.apiKey}` },
+      headers: modelListHeaders(platform),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -120,8 +156,13 @@ export class ModelConfigService {
       ? data.data.map((m: { id?: string }) => m.id).filter(Boolean)
       : [];
     const config = this.getConfig();
-    const p = config.platforms.find((x) => x.id === platformId)!;
-    p.models = models;
+    const index = config.platforms.findIndex((x) => x.id === platformId);
+    config.platforms[index] = reconcilePlatformModels(config.platforms[index], models);
+    if (config.analysisModels) {
+      config.analysisModels = Object.fromEntries(
+        Object.entries(config.analysisModels).filter(([, ref]) => !ref || isModelRefAvailable(ref, config)),
+      );
+    }
     this.saveConfig(config);
     return models;
   }
@@ -130,7 +171,7 @@ export class ModelConfigService {
     try {
       const url = joinUrl(platform.apiBase, '/models');
       const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${platform.apiKey}` },
+        headers: modelListHeaders(platform),
       });
       if (!res.ok) {
         return { success: false, message: `HTTP ${res.status}` };

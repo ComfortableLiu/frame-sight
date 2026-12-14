@@ -30,3 +30,6 @@ yarn-error.log*
 
 # Cache
 *.tsbuildinfo
+
+# 内置 ffmpeg 二进制（yarn postinstall 自动下载）
+apps/desktop/vendor/bin/

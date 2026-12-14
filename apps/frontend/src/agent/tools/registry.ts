@@ -104,7 +104,7 @@ export function createToolRegistry(deps: ToolRuntimeDeps): ToolRegistry {
     ...createAnalysisTools(deps),
     ...createEditingTools(deps),
     ...createSpeechTools(deps),
-    createFfmpegFallbackTool(deps.outputBaseDir),
+    createFfmpegFallbackTool(deps.outputBaseDir, deps.runId),
     createDynamicScriptTool(deps),
   ]) {
     registry.register(tool);

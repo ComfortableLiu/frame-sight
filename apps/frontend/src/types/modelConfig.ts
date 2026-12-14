@@ -1,5 +1,7 @@
 /** 模型配置类型。 */
 
+export type ModelProvider = 'openai' | 'anthropic';
+
 /** 单模型能力标记。 */
 export interface ModelCapabilities {
   audio: boolean;
@@ -22,6 +24,8 @@ export interface ModelPlatform {
   /** API endpoint URL */
   apiBase: string;
   apiKey: string;
+  /** 协议类型，旧配置缺省为 OpenAI；官方 Anthropic 地址可自动识别 */
+  provider?: ModelProvider;
   /** 同步到的全部模型列表 */
   models: string[];
   /** 用户勾选展示的模型 */
@@ -40,6 +44,47 @@ export interface ModelConfig {
     video?: string;
     text?: string;
   };
+}
+
+export function reconcilePlatformModels(platform: ModelPlatform, models: string[]): ModelPlatform {
+  const available = new Set(models);
+  const contextWindows = Object.fromEntries(
+    Object.entries(platform.contextWindows ?? {}).filter(([model]) => available.has(model)),
+  );
+  const modelSettings = platform.modelSettings
+    ? Object.fromEntries(Object.entries(platform.modelSettings).filter(([model]) => available.has(model)))
+    : undefined;
+  return {
+    ...platform,
+    models,
+    selectedModels: (platform.selectedModels ?? []).filter((model) => available.has(model)),
+    contextWindows,
+    modelSettings,
+  };
+}
+
+export function isModelRefAvailable(ref: string, config: ModelConfig): boolean {
+  const separator = ref.indexOf('::');
+  if (separator <= 0) return false;
+  const platformName = ref.slice(0, separator).trim();
+  const modelName = ref.slice(separator + 2).trim();
+  if (!platformName || !modelName) return false;
+  return config.platforms.some((platform) => platform.name === platformName && platform.models.includes(modelName));
+}
+
+export function reconcileModelConfig(config: ModelConfig, platformId: string, models: string[]): ModelConfig {
+  const next: ModelConfig = {
+    ...config,
+    platforms: config.platforms.map((platform) =>
+      platform.id === platformId ? reconcilePlatformModels(platform, models) : platform
+    ),
+  };
+  if (config.analysisModels) {
+    next.analysisModels = Object.fromEntries(
+      Object.entries(config.analysisModels).filter(([, ref]) => !ref || isModelRefAvailable(ref, next)),
+    );
+  }
+  return next;
 }
 
 /** S3 兼容对象存储配置。 */

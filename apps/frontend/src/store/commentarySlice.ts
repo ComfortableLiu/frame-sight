@@ -1,11 +1,17 @@
 import { createSlice, createSelector, type PayloadAction } from '@reduxjs/toolkit';
 import type { ScriptPart } from '../types/script.js';
-import { segmentKey, voiceKey } from '../types/script.js';
+import {
+  getPartSegmentEntries,
+  normalizeSegmentComposeKind,
+  segmentKey,
+  voiceKey,
+} from '../types/script.js';
 
 export type FlowMode = 'normal' | 'agent';
 
 export type SegmentStatus = 'idle' | 'clipping' | 'done' | 'error';
 export type VoiceStatus = 'idle' | 'generating' | 'done' | 'error';
+export type MergedStatus = 'idle' | 'merging' | 'burning' | 'done' | 'error';
 
 export interface CommentarySegmentState {
   partNumber: number;
@@ -21,6 +27,8 @@ export interface CommentarySegmentState {
   mergedUrl?: string;
   mergedBaseOutputPath?: string;
   mergedBaseUrl?: string;
+  mergedStatus?: MergedStatus;
+  mergedError?: string;
   sourceStartMs?: number;
   sourceEndMs?: number;
 }
@@ -36,6 +44,8 @@ export interface CommentaryVoiceState {
   audioUrl?: string;
   version?: number;
   error?: string;
+  /** 合成成功时的台词快照，用于检测「台词改了但没重新合成」 */
+  generatedText?: string;
 }
 
 export interface VoiceSettings {
@@ -266,18 +276,63 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
+/** 清空某段的 Step4 合并产物。 */
+function clearMergedFields(seg: CommentarySegmentState): void {
+  delete seg.mergedOutputPath;
+  delete seg.mergedUrl;
+  delete seg.mergedBaseOutputPath;
+  delete seg.mergedBaseUrl;
+  seg.mergedStatus = 'idle';
+  delete seg.mergedError;
+}
+
+/** 只清字幕烧录产物，保留无字幕底版（mergedBase*）：字幕样式变化后可「仅重烧字幕」。 */
+function clearBurnedFields(seg: CommentarySegmentState): void {
+  delete seg.mergedOutputPath;
+  delete seg.mergedUrl;
+  seg.mergedStatus = 'idle';
+  delete seg.mergedError;
+}
+
+/** 清空某个 part 的 Step5-7 产物。 */
+function clearPartOutputs(state: CommentaryState, partNumber: number | string): void {
+  const pn = String(partNumber);
+  delete state.finalParts[pn];
+  delete state.step6Outputs[pn];
+  delete state.step7Outputs[pn];
+}
+
+/** 清空全部 part 的 Step5-7 产物。 */
+function clearAllPartOutputs(state: CommentaryState): void {
+  state.finalParts = {};
+  state.step6Outputs = {};
+  state.step7Outputs = {};
+}
+
+/** patch 是否真正改动了已有值（避免无谓的级联清空）。 */
+function patchChanged<T extends object>(prev: T, patch: Partial<T>): boolean {
+  return Object.entries(patch).some(
+    ([k, v]) => JSON.stringify(v) !== JSON.stringify((prev as Record<string, unknown>)[k]),
+  );
+}
+
 export function computeMaxAllowedStep(s: CommentaryState): number {
   const hasVideo = Boolean(s.preparedId || s.localVideoPath);
   if (!hasVideo) return 1;
+  const parts = Array.isArray(s.script) ? s.script : [];
   const hasScript =
-    (Array.isArray(s.script) && s.script.length > 0) ||
+    parts.length > 0 ||
     (typeof s.script === 'string' && s.script.trim().length > 0);
   if (!hasScript) return 1;
   const segs = Object.values(s.segments);
   const hasClip = segs.some((x) => x.status === 'done' && x.outputPath);
   if (!hasClip) return 2;
+  // 脚本全是原片片段时 Step3 无可配音段，视为配音条件已满足
+  const hasCommentarySeg = parts.some((p) =>
+    getPartSegmentEntries(p).some((seg) => normalizeSegmentComposeKind(seg.type, seg) === 'commentary'),
+  );
   const voices = Object.values(s.voices);
-  const hasVoice = voices.some((x) => x.status === 'done' && x.outputPath);
+  const hasVoice = !hasCommentarySeg || voices.some((x) => x.status === 'done' && x.outputPath);
   if (!hasVoice) return 3;
   const hasMerged = segs.some((x) => x.mergedOutputPath);
   if (!hasMerged) return 4;
@@ -308,11 +363,12 @@ const commentarySlice = createSlice({
       const p = action.payload;
       const identityChanged = state.localVideoPath && state.localVideoPath !== p.localVideoPath;
       state.localVideoPath = p.localVideoPath;
-      if (p.preparedId != null) state.preparedId = p.preparedId;
-      if (p.inputPath != null) state.inputPath = p.inputPath;
-      if (p.sourceUrl != null) state.sourceUrl = p.sourceUrl;
-      if (p.durationSeconds !== undefined) state.localVideoDurationSeconds = p.durationSeconds;
       if (identityChanged) {
+        // 换视频：源标识与整条流水线产物全部作废
+        state.preparedId = '';
+        state.inputPath = '';
+        state.sourceUrl = '';
+        state.localVideoDurationSeconds = null;
         state.structuredReport = '';
         state.structuredReportSourceVideoLink = '';
         state.step1SrtText = '';
@@ -325,6 +381,10 @@ const commentarySlice = createSlice({
         state.step7Outputs = {};
         state.currentStep = 1;
       }
+      if (p.preparedId != null) state.preparedId = p.preparedId;
+      if (p.inputPath != null) state.inputPath = p.inputPath;
+      if (p.sourceUrl != null) state.sourceUrl = p.sourceUrl;
+      if (p.durationSeconds !== undefined) state.localVideoDurationSeconds = p.durationSeconds;
     },
     setPreparedSource(
       state,
@@ -350,7 +410,17 @@ const commentarySlice = createSlice({
       state.step1SrtText = action.payload;
     },
     setScript(state, action: PayloadAction<ScriptPart[]>) {
+      const changed = JSON.stringify(state.script) !== JSON.stringify(action.payload);
       state.script = action.payload;
+      if (!changed) return;
+      // 新脚本：下游产物全部作废
+      state.streamingScriptText = '';
+      state.segments = {};
+      state.voices = {};
+      state.finalParts = {};
+      state.step6Outputs = {};
+      state.step7Configs = {};
+      state.step7Outputs = {};
     },
     setStreamingScriptText(state, action: PayloadAction<string>) {
       state.streamingScriptText = action.payload;
@@ -366,7 +436,7 @@ const commentarySlice = createSlice({
       const { key, value } = action.payload;
       const prev = state.segments[key];
       state.segments[key] = Object.assign(
-        { startMs: 0, endMs: 0, status: 'idle' as SegmentStatus },
+        { startMs: 0, endMs: 0, status: 'idle' as SegmentStatus, mergedStatus: 'idle' as MergedStatus },
         prev,
         value,
       );
@@ -384,16 +454,14 @@ const commentarySlice = createSlice({
       if (!seg) return;
       Object.assign(seg, patch);
       if (invalidateDownstream && (patch.startMs != null || patch.endMs != null)) {
-        // 时间变更时清空裁剪与合并产物
+        // 时间变更时清空裁剪与合并产物，并级联作废该 part 的 Step5-7 产物
         if (patch.outputPath === undefined) {
           delete seg.outputPath;
           delete seg.segmentUrl;
         }
-        delete seg.mergedOutputPath;
-        delete seg.mergedUrl;
-        delete seg.mergedBaseOutputPath;
-        delete seg.mergedBaseUrl;
+        clearMergedFields(seg);
         if (seg.status === 'done') seg.status = 'idle';
+        clearPartOutputs(state, seg.partNumber);
       }
     },
     upsertVoice(
@@ -423,16 +491,30 @@ const commentarySlice = createSlice({
       Object.assign(v, patch);
     },
     setVoiceSettings(state, action: PayloadAction<Partial<VoiceSettings>>) {
+      const changed = patchChanged(state.voiceSettings, action.payload);
       Object.assign(state.voiceSettings, action.payload);
+      if (!changed) return;
+      // 默认音色/语速变化：合并及之后产物作废（voice 记录含各自快照，由页面层判定是否重合成）
+      for (const seg of Object.values(state.segments)) clearMergedFields(seg);
+      clearAllPartOutputs(state);
     },
     setSubtitleSettings(state, action: PayloadAction<Partial<SubtitleSettings>>) {
+      const changed = patchChanged(state.subtitleSettings, action.payload);
       Object.assign(state.subtitleSettings, action.payload);
+      if (!changed) return;
+      // 字幕样式只影响烧录环节：清烧录产物但保留无字幕底版，Step4 可仅重烧字幕
+      for (const seg of Object.values(state.segments)) clearBurnedFields(seg);
+      clearAllPartOutputs(state);
     },
     setComposeAudioSettings(state, action: PayloadAction<Partial<ComposeAudioSettings>>) {
+      const changed = patchChanged(state.composeAudioSettings, action.payload);
       Object.assign(state.composeAudioSettings, action.payload);
       if (!state.composeAudioSettings.backgroundMusicPath) {
         state.composeAudioSettings.keepVocals = false;
       }
+      if (!changed) return;
+      // 合成参数只影响 Step5 成片：作废 Step5-7 产物
+      clearAllPartOutputs(state);
     },
     addWatermarkHistory(state, action: PayloadAction<{ text: string; opacity: number; fontSize: number }>) {
       const item = action.payload;
@@ -449,14 +531,23 @@ const commentarySlice = createSlice({
     },
     setFinalPart(state, action: PayloadAction<{ partNumber: number | string; outputPath: string; finalUrl: string }>) {
       const { partNumber, outputPath, finalUrl } = action.payload;
-      state.finalParts[String(partNumber)] = { outputPath, finalUrl };
+      const pn = String(partNumber);
+      state.finalParts[pn] = { outputPath, finalUrl };
+      // 成片更新：该 part 的 Step6/7 产物作废
+      delete state.step6Outputs[pn];
+      delete state.step7Outputs[pn];
     },
     setStep6Config(state, action: PayloadAction<{ partNumber: number | string; patch: Partial<Step6ComposeConfig> }>) {
       const pn = String(action.payload.partNumber);
       const prev =
         state.step6Configs[pn] ??
         ({ coverImagePath: '', coverImageUrl: '', forcePortrait: true, texts: [] } satisfies Step6ComposeConfig);
+      const changed = patchChanged(prev, action.payload.patch);
       state.step6Configs[pn] = { ...prev, ...action.payload.patch };
+      if (!changed) return;
+      // 封面/文字配置变化：该 part 的 Step6/7 产物作废
+      delete state.step6Outputs[pn];
+      delete state.step7Outputs[pn];
     },
     setStep6Output(state, action: PayloadAction<{ partNumber: number | string; outputPath: string; finalUrl: string }>) {
       const { partNumber, outputPath, finalUrl } = action.payload;
@@ -493,7 +584,11 @@ const commentarySlice = createSlice({
           ttsSpeed: 1,
           voiceId: '',
         } satisfies Step7AdConfig);
+      const changed = patchChanged(prev, action.payload.patch);
       state.step7Configs[pn] = { ...prev, ...action.payload.patch };
+      if (!changed) return;
+      // 广告配置变化：该 part 的 Step7 产物作废
+      delete state.step7Outputs[pn];
     },
     setStep7Output(state, action: PayloadAction<{ partNumber: number | string; outputPath: string; finalUrl: string }>) {
       const { partNumber, outputPath, finalUrl } = action.payload;
@@ -542,9 +637,12 @@ const commentarySlice = createSlice({
     restoreCommentaryState(state, action: PayloadAction<Partial<CommentaryState>>) {
       const incoming = action.payload || {};
       const merged: CommentaryState = { ...initialState, ...incoming };
+      if (!merged.segments || typeof merged.segments !== 'object') merged.segments = {};
+      if (!merged.voices || typeof merged.voices !== 'object') merged.voices = {};
       // 清洗中间态
       for (const seg of Object.values(merged.segments)) {
         if (seg.status === 'clipping') seg.status = 'idle';
+        if (seg.mergedStatus === 'merging' || seg.mergedStatus === 'burning') seg.mergedStatus = 'idle';
       }
       for (const v of Object.values(merged.voices)) {
         if (v.status === 'generating') v.status = 'idle';
@@ -560,12 +658,23 @@ const commentarySlice = createSlice({
         ...DEFAULT_SUBTITLE_SETTINGS,
         ...(incoming.subtitleSettings || {}),
       };
+      // 嵌套对象与初始值合并，避免旧缓存缺 key 得到 undefined
+      merged.voiceSettings = { ...initialState.voiceSettings, ...(incoming.voiceSettings || {}) };
+      merged.llmModels = { ...initialState.llmModels, ...(incoming.llmModels || {}) };
+      // 流式中间文本不跨会话恢复
+      merged.streamingScriptText = '';
       Object.assign(state, merged);
       state.isGeneratingScript = false;
       state.quickGenerateRunning = false;
     },
-    resetCommentary() {
-      return { ...initialState };
+    resetCommentary(state) {
+      // 预设历史与广告库是用户资产，不随流程重置清空
+      return {
+        ...initialState,
+        step6PresetHistory: state.step6PresetHistory,
+        step6SelectedPresetId: state.step6SelectedPresetId,
+        adVideos: state.adVideos,
+      };
     },
   },
 });

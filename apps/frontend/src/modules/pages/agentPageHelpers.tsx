@@ -3,16 +3,15 @@ import ReactMarkdown from 'react-markdown';
 import type { AgentChatMessage } from '../../store/flowSlice.js';
 import { parseResultPayload, type ResultButton, type MediaItem } from '../../agent/index.js';
 import type { AgentStage } from '../../agent/index.js';
-import { parseToolReturn } from '../../agent/result/builder.js';
-import { ToolContentView } from './toolContentView.js';
 
 interface MessageViewProps {
   message: AgentChatMessage;
   /** 处理按钮的 open 动作（如 'view-report' / 'view-srt'） */
   onOpenTarget?: (target: string) => void;
+  onOpenTool?: (message: AgentChatMessage) => void;
 }
 
-export function MessageView({ message, onOpenTarget }: MessageViewProps): JSX.Element {
+export function MessageView({ message, onOpenTarget, onOpenTool }: MessageViewProps): JSX.Element {
   const [previewMedia, setPreviewMedia] = useState<MediaItem | null>(null);
   const payload = parseResultPayload(message.content);
 
@@ -35,33 +34,23 @@ export function MessageView({ message, onOpenTarget }: MessageViewProps): JSX.El
   }
 
   if (message.isStepMessage) {
-    const parsed = message.toolCallResult?.output ? parseToolReturn(message.toolCallResult.output) : null;
     return (
-      <div className="msg msg-step">
-        <div>
+      <button
+        type="button"
+        className={`msg msg-step msg-step-button ${message.cancelled ? 'cancelled' : ''}`}
+        onClick={() => onOpenTool?.(message)}
+        aria-label={`查看工具调用详情：${message.toolCallName ?? message.content}`}
+      >
+        <span>
           <span className={`tool-badge ${message.toolCallResult?.success ? 'success' : 'error'}`}>
             {message.toolCallResult?.success ? '✓' : '✗'}
           </span>
           <code>{message.content}</code>
-        </div>
+        </span>
         {message.toolCallArgs && (
-          <div className="msg-step-args">
-            {JSON.stringify(message.toolCallArgs).slice(0, 120)}
-          </div>
+          <span className="msg-step-args">{JSON.stringify(message.toolCallArgs).slice(0, 120)}</span>
         )}
-        {parsed && (
-          <div className="msg-step-result">
-            {parsed.error && <div className="tool-badge error">{parsed.error}</div>}
-            {parsed.description && <div className="analysis-step-detail">{parsed.description}</div>}
-            {parsed.content && <ToolContentView content={parsed.content} />}
-            {parsed.wosUrl && (
-              <div className="analysis-step-detail">
-                <a href={parsed.wosUrl} target="_blank" rel="noreferrer">{parsed.wosUrl}</a>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      </button>
     );
   }
 
@@ -116,7 +105,8 @@ export function MessageView({ message, onOpenTarget }: MessageViewProps): JSX.El
   }
 
   return (
-    <div className={`msg ${message.role === 'user' ? 'msg-user' : 'msg-assistant'}`}>
+    <div className={`msg ${message.role === 'user' ? 'msg-user' : 'msg-assistant'} ${message.cancelled ? 'msg-cancelled' : ''}`}>
+      {message.cancelled && <span className="msg-cancelled-label">本轮已取消</span>}
       <ReactMarkdown>{message.content}</ReactMarkdown>
     </div>
   );

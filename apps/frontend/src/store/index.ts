@@ -5,14 +5,20 @@ import flowReducer, {
 } from './flowSlice.js';
 import modelConfigReducer from './modelConfigSlice.js';
 import commentaryReducer, { type CommentaryState } from './commentarySlice.js';
+import analysisReducer, { type AnalysisState } from './analysisSlice.js';
 
 const CACHE_KEY = 'frame-sight:flow-cache';
 const COMMENTARY_CACHE_KEY = 'frame-sight:commentary-cache';
+const ANALYSIS_CACHE_KEY = 'frame-sight:analysis-cache';
+/** commentary 缓存结构版本，结构不兼容时递增，旧缓存直接丢弃 */
+const COMMENTARY_CACHE_VERSION = 2;
+const SAVE_DEBOUNCE_MS = 500;
 
 export interface RootState {
   flow: FlowState;
   modelConfig: ReturnType<typeof modelConfigReducer>;
   commentary: CommentaryState;
+  analysis: AnalysisState;
 }
 
 export const store = configureStore({
@@ -20,30 +26,78 @@ export const store = configureStore({
     flow: flowReducer,
     modelConfig: modelConfigReducer,
     commentary: commentaryReducer,
+    analysis: analysisReducer,
   },
 });
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let flowSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let commentarySaveTimer: ReturnType<typeof setTimeout> | null = null;
+let analysisSaveTimer: ReturnType<typeof setTimeout> | null = null;
+/** 超配额等写入失败只告警一次的 key 集合 */
+const writeWarnedKeys = new Set<string>();
 
-export function cacheSave(): void {
+function writeCache(key: string, value: string): void {
   try {
-    const state = store.getState();
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ flow: state.flow }));
-  } catch {
-    // ignore
-  }
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      const state = store.getState();
-      localStorage.setItem(
-        COMMENTARY_CACHE_KEY,
-        JSON.stringify({ commentary: state.commentary }),
-      );
-    } catch {
-      // ignore
+    localStorage.setItem(key, value);
+  } catch (err) {
+    if (!writeWarnedKeys.has(key)) {
+      writeWarnedKeys.add(key);
+      console.warn(`[store] 本地缓存写入失败（可能超出配额）：${key}`, err);
     }
-  }, 500);
+  }
+}
+
+function saveFlowCache(): void {
+  writeCache(CACHE_KEY, JSON.stringify({ flow: store.getState().flow }));
+}
+
+function saveCommentaryCache(): void {
+  writeCache(
+    COMMENTARY_CACHE_KEY,
+    JSON.stringify({ version: COMMENTARY_CACHE_VERSION, commentary: store.getState().commentary }),
+  );
+}
+
+function saveAnalysisCache(): void {
+  writeCache(ANALYSIS_CACHE_KEY, JSON.stringify({ analysis: store.getState().analysis }));
+}
+
+/** 防抖写入本地缓存；卸载前由 cacheFlush 兜底。 */
+export function cacheSave(): void {
+  if (flowSaveTimer) clearTimeout(flowSaveTimer);
+  flowSaveTimer = setTimeout(() => {
+    flowSaveTimer = null;
+    saveFlowCache();
+  }, SAVE_DEBOUNCE_MS);
+  if (commentarySaveTimer) clearTimeout(commentarySaveTimer);
+  commentarySaveTimer = setTimeout(() => {
+    commentarySaveTimer = null;
+    saveCommentaryCache();
+  }, SAVE_DEBOUNCE_MS);
+  if (analysisSaveTimer) clearTimeout(analysisSaveTimer);
+  analysisSaveTimer = setTimeout(() => {
+    analysisSaveTimer = null;
+    saveAnalysisCache();
+  }, SAVE_DEBOUNCE_MS);
+}
+
+/** 立即落盘所有待写入的缓存。 */
+export function cacheFlush(): void {
+  if (flowSaveTimer) {
+    clearTimeout(flowSaveTimer);
+    flowSaveTimer = null;
+  }
+  if (commentarySaveTimer) {
+    clearTimeout(commentarySaveTimer);
+    commentarySaveTimer = null;
+  }
+  if (analysisSaveTimer) {
+    clearTimeout(analysisSaveTimer);
+    analysisSaveTimer = null;
+  }
+  saveFlowCache();
+  saveCommentaryCache();
+  saveAnalysisCache();
 }
 
 export function cacheLoad(): void {
@@ -62,8 +116,20 @@ export function cacheLoad(): void {
     const raw = localStorage.getItem(COMMENTARY_CACHE_KEY);
     if (raw) {
       const data = JSON.parse(raw);
-      if (data?.commentary) {
+      // 版本不符的旧缓存直接丢弃
+      if (data?.version === COMMENTARY_CACHE_VERSION && data?.commentary) {
         store.dispatch({ type: 'commentary/restoreCommentaryState', payload: data.commentary });
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const raw = localStorage.getItem(ANALYSIS_CACHE_KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (data?.analysis) {
+        store.dispatch({ type: 'analysis/restoreAnalysisState', payload: data.analysis });
       }
     }
   } catch {
@@ -75,6 +141,12 @@ export function cacheLoad(): void {
 store.subscribe(() => {
   cacheSave();
 });
+
+// 卸载前同步兜底落盘
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', cacheFlush);
+  window.addEventListener('pagehide', cacheFlush);
+}
 
 export type AppDispatch = typeof store.dispatch;
 export { selectAgentSessionsSorted };

@@ -70,7 +70,7 @@ const PATH_ESCAPE_PATTERNS = ['../', '/etc', '/usr', '~/'];
 export class AgentScriptToolService {
   /** runId → toolName → RegisteredTool */
   private registry = new Map<string, Map<string, RegisteredTool>>();
-  private activeExecutions = new Map<string, AbortController>();
+  private activeExecutions = new Map<string, { runId: string; controller: AbortController }>();
   private outputBaseDir: string;
 
   constructor(outputBaseDir: string) {
@@ -153,11 +153,12 @@ export class AgentScriptToolService {
     if (!tool) {
       return { success: false, output: '', error: `未注册工具: ${name}` };
     }
+    if (signal?.aborted) return { success: false, output: '', error: '已取消' };
     const execId = randomUUID();
     const controller = new AbortController();
-    this.activeExecutions.set(execId, controller);
+    this.activeExecutions.set(execId, { runId, controller });
     const onAbort = () => controller.abort();
-    signal?.addEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const start = Date.now();
     const outputFiles: string[] = [];
@@ -169,6 +170,11 @@ export class AgentScriptToolService {
         LIMITS.maxTimeoutMs,
       );
       timer.unref?.();
+    });
+    const cancelled = new Promise<DynamicScriptExecutionResult>((resolve) => {
+      controller.signal.addEventListener('abort', () => {
+        resolve({ success: false, output: '', error: '已取消' });
+      }, { once: true });
     });
 
     const run = (async (): Promise<DynamicScriptExecutionResult> => {
@@ -208,13 +214,16 @@ export class AgentScriptToolService {
       }
     })();
 
-    const result = await Promise.race([run, timeout]);
+    const result = await Promise.race([run, timeout, cancelled]);
     signal?.removeEventListener('abort', onAbort);
     this.activeExecutions.delete(execId);
     return result;
   }
 
   cleanupRun(runId: string): void {
+    for (const execution of this.activeExecutions.values()) {
+      if (execution.runId === runId) execution.controller.abort();
+    }
     this.registry.delete(runId);
   }
 

@@ -1,6 +1,10 @@
-import { useDispatch } from 'react-redux';
-import { useRouter } from '../router/Router.js';
-import { setFlowMode } from '../../store/commentarySlice.js';
+import { useDispatch, useSelector } from 'react-redux';
+import { useRouter, stepToRoute } from '../router/Router.js';
+import {
+  selectCurrentStep,
+  selectMaxAllowedStep,
+  setFlowMode,
+} from '../../store/commentarySlice.js';
 import { useTheme } from '../../hooks/useTheme.js';
 
 const cardStyle: React.CSSProperties = {
@@ -37,6 +41,8 @@ export function HomePage(): JSX.Element {
   const dispatch = useDispatch();
   const { push } = useRouter();
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
+  const commentaryStep = useSelector(selectCurrentStep);
+  const commentaryMaxStep = useSelector(selectMaxAllowedStep);
 
   const enterAgent = () => {
     dispatch(setFlowMode('agent'));
@@ -45,7 +51,12 @@ export function HomePage(): JSX.Element {
 
   const enterCommentary = () => {
     dispatch(setFlowMode('normal'));
-    push('commentary-step-1');
+    // 恢复到上次进度，而不是强行拉回第一步
+    push(stepToRoute(Math.min(commentaryStep, commentaryMaxStep)));
+  };
+
+  const enterAnalysis = () => {
+    push('analysis');
   };
 
   return (
@@ -146,6 +157,29 @@ export function HomePage(): JSX.Element {
             </div>
             <div style={{ marginTop: 'auto', color: 'var(--accent, #4f6ef7)', fontSize: 13, fontWeight: 500 }}>
               进入对话 →
+            </div>
+          </button>
+
+          <button
+            type="button"
+            style={{ ...cardStyle }}
+            onClick={enterAnalysis}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.borderColor = 'var(--border-active, #4f6ef7)';
+              e.currentTarget.style.boxShadow = '0 0 0 1px var(--accent-glow, rgba(79,110,247,0.25))';
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.borderColor = 'var(--border, #2a2d42)';
+              e.currentTarget.style.boxShadow = 'none';
+            }}
+          >
+            <div style={{ ...iconBoxStyle, color: 'var(--accent, #4f6ef7)' }}>析</div>
+            <div style={{ fontSize: 18, fontWeight: 600 }}>分析列表</div>
+            <div style={{ color: 'var(--text-secondary, #8b8fa8)', fontSize: 13, lineHeight: 1.6 }}>
+              集中管理视频分析，同视频判重并共享报告，支持多选和并行处理。
+            </div>
+            <div style={{ marginTop: 'auto', color: 'var(--accent, #4f6ef7)', fontSize: 13, fontWeight: 500 }}>
+              查看分析任务 →
             </div>
           </button>
 

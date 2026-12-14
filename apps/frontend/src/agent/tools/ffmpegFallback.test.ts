@@ -1,5 +1,9 @@
-import { describe, it, expect } from 'vitest';
-import { validateFfmpegCommand } from './ffmpegFallback.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { createFfmpegFallbackTool, validateFfmpegCommand } from './ffmpegFallback.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const BASE = '/media/agent-outputs/abc';
 
@@ -33,5 +37,18 @@ describe('validateFfmpegCommand', () => {
   it('rejects empty args', () => {
     const r = validateFfmpegCommand([], BASE);
     expect(r.valid).toBe(false);
+  });
+
+  it('把 runId 传给 FFmpeg 以支持停止当前会话', async () => {
+    const ffmpegExecute = vi.fn(async () => ({ success: true, stdout: '', stderr: '', exitCode: 0 }));
+    vi.stubGlobal('window', { viewPoint: { ffmpegExecute } });
+    const tool = createFfmpegFallbackTool(BASE, 'run-stop');
+
+    await tool.handler({ args: ['-i', 'in.mp4', `${BASE}/out.mp4`] });
+
+    expect(ffmpegExecute).toHaveBeenCalledWith({
+      args: ['-i', 'in.mp4', `${BASE}/out.mp4`],
+      runId: 'run-stop',
+    });
   });
 });

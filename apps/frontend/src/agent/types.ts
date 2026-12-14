@@ -70,6 +70,8 @@ export interface TodoItem {
   status: TodoStatus;
   attempts: number;
   lastError?: string;
+  /** 工具成功后的简短结果摘要 */
+  result?: string;
 }
 
 export interface ParsedAgentResponse {
@@ -208,6 +210,8 @@ export interface LlmEndpoint {
   apiKey: string;
   modelName: string;
   supportsThinking: boolean;
+  /** 协议类型，缺省为 OpenAI */
+  provider?: import('../types/modelConfig.js').ModelProvider;
   /** 用户设置的该模型上下文窗口大小（token）。undefined 表示未设置，回退默认 200000。 */
   contextWindow?: number;
 }

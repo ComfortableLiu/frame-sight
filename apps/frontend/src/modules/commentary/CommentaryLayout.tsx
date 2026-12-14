@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Steps, Button, Space, Typography } from 'antd';
+import { App as AntdApp, Steps, Button, Space, Typography } from 'antd';
 import { useSelector, useDispatch } from 'react-redux';
 import {
   selectCurrentStep,
@@ -18,6 +18,7 @@ import { Step4Page } from './Step4Page.js';
 import { Step5Page } from './Step5Page.js';
 import { Step6Page } from './Step6Page.js';
 import { Step7Page } from './Step7Page.js';
+import { FeedbackBridge } from './feedback.js';
 
 const STEP_TITLES = [
   '上传与脚本',
@@ -121,16 +122,20 @@ export function CommentaryLayout(): JSX.Element {
   };
 
   return (
-    <div
-      style={{
-        height: '100vh',
-        display: 'flex',
-        flexDirection: 'column',
-        overflow: 'hidden',
-        background: 'var(--bg-base)',
-        color: 'var(--text-primary)',
-      }}
-    >
+    // antd <App> 提供 message/modal/notification 上下文实例（消费外层 ConfigProvider 的动态主题）；
+    // FeedbackBridge 把实例写入模块级 holder，供非组件代码使用
+    <AntdApp>
+      <FeedbackBridge />
+      <div
+        style={{
+          height: '100vh',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          background: 'var(--bg-base)',
+          color: 'var(--text-primary)',
+        }}
+      >
       <div
         style={{
           flexShrink: 0,
@@ -157,6 +162,9 @@ export function CommentaryLayout(): JSX.Element {
           </Button>
         </Space>
         <Space>
+          <Button size="small" onClick={() => push('analysis')}>
+            分析列表
+          </Button>
           <Button size="small" onClick={() => push('settings')}>
             设置
           </Button>
@@ -186,6 +194,7 @@ export function CommentaryLayout(): JSX.Element {
       >
         {renderStep()}
       </div>
-    </div>
+      </div>
+    </AntdApp>
   );
 }

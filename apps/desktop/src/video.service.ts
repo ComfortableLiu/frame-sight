@@ -1,14 +1,20 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { summarizeFfmpegError } from './commentary-video.service.js';
+import { ffmpegBin, ffprobeBin } from './ffmpeg-bin.js';
 
 export interface FfmpegExecuteArgs {
   args: string[];
+  /** 默认使用 ffmpeg；读取媒体元数据时可指定 ffprobe。 */
+  executable?: string;
   cwd?: string;
   /** 超时毫秒，默认 10 分钟 */
   timeoutMs?: number;
   /** stderr/stdout 最大累积字符，防止 OOM */
   maxBufferChars?: number;
+  /** Agent 会话执行 ID，用于取消该次任务启动的进程 */
+  runId?: string;
 }
 
 export interface FfmpegExecuteResult {
@@ -18,6 +24,7 @@ export interface FfmpegExecuteResult {
   exitCode: number | null;
   outputPath?: string;
   timedOut?: boolean;
+  cancelled?: boolean;
 }
 
 export interface VideoInfo {
@@ -33,19 +40,29 @@ export interface VideoInfo {
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BUFFER_CHARS = 2 * 1024 * 1024; // 2MB 文本
 
-function ffmpegBin(): string {
-  return process.env.FFMPEG_PATH ?? 'ffmpeg';
-}
-
 export class VideoService {
+  private activeFfmpeg = new Map<string, Set<{ child: ChildProcess; cancel: () => void }>>();
+  private cancelledFfmpegRuns = new Set<string>();
+
+  cancelFfmpeg(runId: string): boolean {
+    this.cancelledFfmpegRuns.add(runId);
+    const active = this.activeFfmpeg.get(runId);
+    if (!active?.size) return false;
+    for (const execution of active) execution.cancel();
+    return true;
+  }
+
   async executeFfmpeg(args: FfmpegExecuteArgs): Promise<FfmpegExecuteResult> {
+    if (args.runId && this.cancelledFfmpegRuns.has(args.runId)) {
+      return { success: false, stdout: '', stderr: '[cancelled]', exitCode: null, cancelled: true };
+    }
     const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxBuf = args.maxBufferChars ?? MAX_BUFFER_CHARS;
 
     return new Promise((resolve) => {
       let child: ChildProcess;
       try {
-        child = spawn(ffmpegBin(), args.args, { cwd: args.cwd });
+        child = spawn(args.executable ?? ffmpegBin(), args.args, { cwd: args.cwd });
       } catch (err) {
         resolve({
           success: false,
@@ -60,13 +77,41 @@ export class VideoService {
       let stderr = '';
       let resolved = false;
       let timedOut = false;
+      let cancelled = false;
+      const execution = {
+        child,
+        cancel: () => {
+          cancelled = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        },
+      };
+      if (args.runId) {
+        const active = this.activeFfmpeg.get(args.runId) ?? new Set<typeof execution>();
+        active.add(execution);
+        this.activeFfmpeg.set(args.runId, active);
+      }
 
       const finish = (result: Omit<FfmpegExecuteResult, 'outputPath'>) => {
         if (resolved) return;
         resolved = true;
         clearTimeout(timer);
+        if (args.runId) {
+          const active = this.activeFfmpeg.get(args.runId);
+          active?.delete(execution);
+          if (!active?.size) this.activeFfmpeg.delete(args.runId);
+        }
         const output = findOutput(args.args);
-        resolve({ ...result, outputPath: output });
+        resolve({
+          ...result,
+          success: result.success && !cancelled,
+          stderr: cancelled ? `${result.stderr}\n[cancelled]` : result.stderr,
+          cancelled,
+          outputPath: output,
+        });
       };
 
       const onStderr = (d: Buffer) => {
@@ -102,13 +147,21 @@ export class VideoService {
     });
   }
 
-  async getMediaDuration(filePath: string): Promise<number | null> {
+  async getMediaDuration(filePath: string, runId?: string): Promise<number | null> {
     const res = await this.executeFfmpeg({
-      args: ['-i', filePath, '-f', 'null', '-'],
+      executable: ffprobeBin(),
+      args: [
+        '-v', 'error',
+        '-show_entries', 'format=duration',
+        '-of', 'default=noprint_wrappers=1:nokey=1',
+        filePath,
+      ],
+      timeoutMs: 15_000,
+      ...(runId ? { runId } : {}),
     });
-    const m = res.stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/);
-    if (!m) return null;
-    return parseInt(m[1]) * 3600 + parseInt(m[2]) * 60 + parseFloat(m[3]);
+    if (!res.success) return null;
+    const duration = Number(res.stdout.trim());
+    return Number.isFinite(duration) && duration >= 0 ? duration : null;
   }
 
   async probeVideoQuality(filePath: string): Promise<VideoInfo> {
@@ -153,29 +206,59 @@ export class VideoService {
     const res = await this.executeFfmpeg({
       args: ['-i', inputPath, '-vn', '-acodec', 'libmp3lame', outputPath],
     });
-    return { success: res.success, outputPath: res.success ? outputPath : undefined, error: res.success ? undefined : res.stderr.slice(0, 300) };
+    return { success: res.success, outputPath: res.success ? outputPath : undefined, error: res.success ? undefined : summarizeFfmpegError(res.stderr) };
   }
 
-  async prepareSource(source: { filePath: string }): Promise<{
+  /**
+   * 编码级可播性判定（对齐 view-point shouldGeneratePreviewProxy）：
+   * 容器白名单（mp4/webm/m4v/mov）+ 视频编码（h264/vp8/vp9/av1）+
+   * 音频编码（aac/mp3/opus/vorbis/flac/pcm_s16le，无音轨视为可播）；
+   * 探测失败保守返回需要转码
+   */
+  async shouldGeneratePreviewProxy(filePath: string, runId?: string): Promise<boolean> {
+    const ext = path.extname(filePath).toLowerCase();
+    if (!new Set(['.mp4', '.webm', '.m4v', '.mov']).has(ext)) return true;
+    try {
+      // 仅解 1s 用于读取流信息，避免整片解码
+      const res = await this.executeFfmpeg({
+        args: ['-hide_banner', '-i', filePath, '-t', '1', '-f', 'null', '-'],
+        timeoutMs: 30000,
+        ...(runId ? { runId } : {}),
+      });
+      const text = String(res.stderr || '').toLowerCase();
+      const videoCodec = (text.match(/video:\s*([a-z0-9_]+)/i)?.[1] || '').toLowerCase();
+      const audioCodec = (text.match(/audio:\s*([a-z0-9_]+)/i)?.[1] || '').toLowerCase();
+      const videoOk = new Set(['h264', 'vp8', 'vp9', 'av1']).has(videoCodec);
+      const audioOk =
+        !audioCodec ||
+        new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le']).has(audioCodec);
+      return !(videoOk && audioOk);
+    } catch {
+      return true;
+    }
+  }
+
+  async prepareSource(source: { filePath: string; runId?: string }): Promise<{
     preparedId: string;
     inputPath: string;
     durationSeconds: number | null;
   }> {
-    // 转码为可预览 mp4（若已是 mp4 则直接用）
-    const ext = path.extname(source.filePath).toLowerCase();
+    // 转码为可预览 mp4（编码级判定可直播则直接用，不再只看扩展名）
     const preparedId = `prep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    if (ext === '.mp4') {
-      const duration = await this.getMediaDuration(source.filePath);
+    const needsTranscode = await this.shouldGeneratePreviewProxy(source.filePath, source.runId);
+    if (!needsTranscode) {
+      const duration = await this.getMediaDuration(source.filePath, source.runId);
       return { preparedId, inputPath: source.filePath, durationSeconds: duration };
     }
     const outputPath = path.join(path.dirname(source.filePath), `${preparedId}.mp4`);
     const res = await this.executeFfmpeg({
       args: ['-i', source.filePath, '-c:v', 'libx264', '-preset', 'fast', '-c:a', 'aac', outputPath],
+      ...(source.runId ? { runId: source.runId } : {}),
     });
     if (!res.success) {
-      throw new Error(`转码失败: ${res.stderr.slice(0, 300)}`);
+      throw new Error(`转码失败: ${summarizeFfmpegError(res.stderr)}`);
     }
-    const duration = await this.getMediaDuration(outputPath);
+    const duration = await this.getMediaDuration(outputPath, source.runId);
     return { preparedId, inputPath: outputPath, durationSeconds: duration };
   }
 
@@ -185,6 +268,7 @@ export class VideoService {
     endMs: number;
     outputPath: string;
     originalClipVolume?: number;
+    runId?: string;
   }): Promise<{ success: boolean; outputPath?: string; error?: string }> {
     // 输入校验
     if (!args.inputPath || !args.outputPath) {
@@ -207,17 +291,19 @@ export class VideoService {
         '-af', `volume=${volume}`,
         args.outputPath,
       ],
+      ...(args.runId ? { runId: args.runId } : {}),
     });
     return {
       success: res.success,
       outputPath: res.success ? args.outputPath : undefined,
-      error: res.success ? undefined : res.stderr.slice(0, 300),
+      error: res.success ? undefined : summarizeFfmpegError(res.stderr),
     };
   }
 
   async composePartVideo(args: {
     segments: Array<{ clipPath: string; startMs: number; endMs: number }>;
     outputPath: string;
+    runId?: string;
   }): Promise<{ success: boolean; outputPath?: string; error?: string }> {
     if (!args.segments || args.segments.length === 0) {
       return { success: false, error: 'segments 为空' };
@@ -233,6 +319,7 @@ export class VideoService {
       fs.writeFileSync(listPath, list, 'utf8');
       res = await this.executeFfmpeg({
         args: ['-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', args.outputPath],
+        ...(args.runId ? { runId: args.runId } : {}),
       });
     } finally {
       try {
@@ -244,7 +331,7 @@ export class VideoService {
     return {
       success: res.success,
       outputPath: res.success ? args.outputPath : undefined,
-      error: res.success ? undefined : res.stderr.slice(0, 300),
+      error: res.success ? undefined : summarizeFfmpegError(res.stderr),
     };
   }
 }

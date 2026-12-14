@@ -2,6 +2,7 @@ import { ipcMain, dialog, BrowserWindow, app } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
+import { createHash, randomUUID } from 'node:crypto';
 import { CommentaryVideoService } from './commentary-video.service.js';
 import { localMediaUrl, registerLocalMedia, resolveLocalMediaToken } from './local-media-protocol.js';
 import { VoiceConfigService } from './voice-config.service.js';
@@ -35,6 +36,14 @@ function safeJoinUnder(root: string, ...parts: string[]): string | null {
   const rootResolved = path.resolve(root);
   if (abs !== rootResolved && !abs.startsWith(rootResolved + path.sep)) return null;
   return abs;
+}
+
+/** 判断 p 是否位于 root 目录内（含 root 本身） */
+function isUnder(root: string, p: string): boolean {
+  if (!p || typeof p !== 'string') return false;
+  const rootResolved = path.resolve(root);
+  const abs = path.resolve(p);
+  return abs === rootResolved || abs.startsWith(rootResolved + path.sep);
 }
 
 function arrayBufferToBase64(buf: ArrayBuffer): string {
@@ -78,6 +87,18 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
   const voiceConfig = new VoiceConfigService();
   const adVideosFile = path.join(mediaRoot, 'commentary', 'ad-videos.json');
   fs.mkdirSync(path.dirname(adVideosFile), { recursive: true });
+  // 广告素材受管目录：add 时复制进来，源文件被移动/删除后注册表回放仍可用（对齐 view-point）
+  const adVideosDir = path.join(app.getPath('userData'), 'frame-sight', 'ad-videos');
+
+  // 允许扫描的自定义字体目录（与 composeCoverVideo 的 fontFamily 白名单共用）
+  const fontDirs = [
+    path.join(app.getPath('userData'), 'fonts'),
+    path.join(os.homedir(), 'Library/Fonts'),
+    '/System/Library/Fonts',
+    '/Library/Fonts',
+    'C:/Windows/Fonts',
+  ];
+  service.setFontDirs(fontDirs);
 
   const loadAds = (): AdVideoRecord[] => {
     try {
@@ -85,6 +106,12 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
       const raw = JSON.parse(fs.readFileSync(adVideosFile, 'utf8'));
       return Array.isArray(raw) ? raw : [];
     } catch {
+      // JSON 损坏时备份原文件再返回空，避免静默覆盖用户素材库
+      try {
+        fs.copyFileSync(adVideosFile, `${adVideosFile}.bak`);
+      } catch {
+        /* ignore */
+      }
       return [];
     }
   };
@@ -115,20 +142,21 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     return { canceled: false, filePath, previewUrl: localMediaUrl('bgm', filePath) };
   });
 
+  const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
   ipcMain.handle('vp:get-image-preview-url', (_e, filePath: string) => {
-    try {
-      return { previewUrl: localMediaUrl('image', filePath) };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
-    }
+    const ext = path.extname(String(filePath || '')).toLowerCase();
+    if (!IMAGE_EXTS.has(ext)) throw new Error('不支持的图片格式');
+    if (!fs.existsSync(filePath)) throw new Error('文件不存在');
+    return { previewUrl: localMediaUrl('image', filePath) };
   });
 
   // ── prepared / probe ──
   ipcMain.handle('vp:probe-source-preview', async (_e, input: { filePath: string }) => {
     try {
       const info = await service.probe(input.filePath);
-      const codecNeedTranscode = false;
-      return { ...info, needTranscode: codecNeedTranscode || !input.filePath.toLowerCase().endsWith('.mp4') };
+      // 编码级可播性判定（容器+编码白名单），不再只看扩展名
+      const needTranscode = await service.shouldGeneratePreviewProxy(input.filePath);
+      return { ...info, needTranscode };
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
@@ -148,13 +176,10 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     }
   });
 
-  // ── 裁剪 / 合并 / 字幕 ──
-  ipcMain.handle('vp:clip-segment', (_e, args: { preparedId: string; partNumber: number | string; segmentIndex: number; startMs: number; endMs: number; inputPath?: string }) => {
-    if (!isSafePathSegment(String(args.preparedId || ''))) {
-      return Promise.reject(new Error('非法 preparedId'));
-    }
-    return service.clipSegment(args);
-  });
+  // ── 裁剪 / 合并 / 字幕（preparedId/partNumber/segmentIndex 由服务层统一严格校验） ──
+  ipcMain.handle('vp:clip-segment', (_e, args: { preparedId: string; partNumber: number | string; segmentIndex: number; startMs: number; endMs: number; inputPath?: string }) =>
+    service.clipSegment(args),
+  );
   ipcMain.handle('vp:merge-segment-with-voice', (_e, args) => service.mergeSegmentWithVoice(args));
   ipcMain.handle('vp:burn-subtitles', (_e, args) => service.burnSubtitles(args));
   ipcMain.handle('vp:get-media-duration-seconds', (_e, filePath: string) =>
@@ -165,6 +190,11 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
   );
   ipcMain.handle('vp:compress-video-for-upload', (_e, args) => service.compressVideoForUpload(args));
   ipcMain.handle('vp:change-audio-speed', async (_e, args: { inputPath: string; speed: number; outputPath: string }) => {
+    // outputPath 限定媒体目录内；inputPath 限定媒体目录或系统临时目录
+    if (!isUnder(mediaRoot, args?.outputPath)) throw new Error('outputPath 必须位于媒体目录内');
+    if (!isUnder(mediaRoot, args?.inputPath) && !isUnder(os.tmpdir(), args?.inputPath)) {
+      throw new Error('inputPath 必须位于媒体目录或系统临时目录内');
+    }
     try {
       await service.changeAudioSpeed(args.inputPath, args.speed, args.outputPath);
       return { success: true, outputPath: args.outputPath };
@@ -172,6 +202,17 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
+
+  // ── Step1 中间产物缓存（preparedId/name 由服务层统一严格校验） ──
+  ipcMain.handle('vp:write-step1-artifact', (_e, args: { preparedId: string; name: string; content: string }) =>
+    service.writeStep1Artifact(args),
+  );
+  ipcMain.handle('vp:list-step1-artifacts', (_e, args: { preparedId: string }) =>
+    service.listStep1Artifacts(args),
+  );
+  ipcMain.handle('vp:read-step1-artifact', (_e, args: { preparedId: string; name: string }) =>
+    service.readStep1Artifact(args),
+  );
 
   // ── 成片 ──
   ipcMain.handle('vp:compose-part-video', (_e, args) => service.composePartVideo(args));
@@ -218,14 +259,30 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     }));
     return { items };
   });
+  const AD_VIDEO_EXTS = new Set(['.mp4', '.mov', '.m4v', '.webm', '.mkv']);
   ipcMain.handle('vp:ad-videos-add', (_e, payload: { name: string; description: string; filePath: string }) => {
+    const name = String(payload?.name || '').trim();
+    if (!name) throw new Error('广告名称不能为空');
+    if (name.length > 100) throw new Error('广告名称过长（最多 100 字）');
+    const srcPath = path.resolve(String(payload?.filePath || ''));
+    const ext = path.extname(srcPath).toLowerCase();
+    if (!AD_VIDEO_EXTS.has(ext)) throw new Error('不支持的广告视频格式');
+    if (!fs.existsSync(srcPath)) throw new Error('广告视频文件不存在');
+    // 复制进受管目录再注册（对齐 view-point）：重启后注册表回放也能覆盖
+    const destPath = path.join(adVideosDir, `${randomUUID()}${ext}`);
+    try {
+      fs.mkdirSync(adVideosDir, { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
+    } catch (err) {
+      throw new Error(`广告视频复制失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
     const items = loadAds();
     const id = `ad_${Date.now()}`;
     items.push({
       id,
-      name: payload.name,
-      description: payload.description || '',
-      filePath: payload.filePath,
+      name,
+      description: String(payload?.description || '').slice(0, 500),
+      filePath: destPath,
     });
     saveAds(items);
     return { ok: true, id };
@@ -241,56 +298,77 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     return { ok: idx >= 0 };
   });
   ipcMain.handle('vp:ad-videos-delete', (_e, id: string) => {
-    const items = loadAds().filter((x) => x.id !== id);
-    saveAds(items);
+    const items = loadAds();
+    const target = items.find((x) => x.id === id);
+    const next = items.filter((x) => x.id !== id);
+    if (next.length === items.length) return { ok: false };
+    // 连受管文件一起删；仅删受管目录内的副本，指向旧外部路径的条目不动（向前兼容）
+    if (target && isUnder(adVideosDir, target.filePath) && fs.existsSync(target.filePath)) {
+      try {
+        fs.unlinkSync(target.filePath);
+      } catch {
+        /* ignore */
+      }
+    }
+    saveAds(next);
     return { ok: true };
   });
 
   // ── 字体 ──
   ipcMain.handle('vp:list-custom-fonts', () => {
-    const fontDirs = [
-      path.join(app.getPath('userData'), 'fonts'),
-      path.join(os.homedir(), 'Library/Fonts'),
-      '/System/Library/Fonts',
-      '/Library/Fonts',
-      'C:/Windows/Fonts',
-    ];
-    const items: Array<{ id: string; alias: string; filePath: string; previewUrl: string }> = [];
-    const exts = new Set(['.ttf', '.otf', '.ttc']);
+    // id 用文件路径 hash，跨会话稳定（位置序号依赖扫描顺序会错位）
+    const fontId = (filePath: string) =>
+      `font_${createHash('sha1').update(path.resolve(filePath)).digest('hex').slice(0, 8)}`;
+    const items: Array<{ id: string; alias: string; filePath: string }> = [];
+    const seen = new Set<string>();
+    const exts = new Set(['.ttf', '.otf', '.ttc', '.otc']);
+    // 递归收集目录下字体文件（对齐 view-point）
+    const collectFonts = (dir: string): string[] => {
+      const out: string[] = [];
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return out;
+      }
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) out.push(...collectFonts(full));
+        else if (exts.has(path.extname(e.name).toLowerCase())) out.push(full);
+      }
+      return out;
+    };
     for (const dir of fontDirs) {
       try {
         if (!fs.existsSync(dir)) continue;
-        const entries = fs.readdirSync(dir).slice(0, 80);
-        for (const e of entries) {
-          const ext = path.extname(e).toLowerCase();
-          if (!exts.has(ext)) continue;
-          const filePath = path.join(dir, e);
-          const id = `font_${items.length}`;
-          items.push({
-            id,
-            alias: path.basename(e, ext),
-            filePath,
-            previewUrl: localMediaUrl('image', filePath),
-          });
-          if (items.length >= 40) break;
+        for (const f of collectFonts(dir)) {
+          const filePath = path.resolve(f);
+          if (seen.has(filePath)) continue;
+          seen.add(filePath);
+          items.push({ id: fontId(filePath), alias: path.basename(filePath, path.extname(filePath)), filePath });
         }
       } catch {
         /* ignore */
       }
-      if (items.length >= 40) break;
     }
     if (!items.length) {
       const fallback = service.resolveWatermarkFontPath();
       if (fallback) {
         items.push({
-          id: 'font_system',
+          id: fontId(fallback),
           alias: path.basename(fallback),
           filePath: fallback,
-          previewUrl: localMediaUrl('image', fallback),
         });
       }
     }
-    return { items };
+    // 排序保证稳定，再限量；仅对最终返回的字体注册 local-media（前缀 font），previewUrl 供前端 @font-face 消费
+    items.sort((a, b) => a.filePath.localeCompare(b.filePath));
+    return {
+      items: items.slice(0, 200).map((it) => ({
+        ...it,
+        previewUrl: localMediaUrl('font', it.filePath),
+      })),
+    };
   });
 
   // ── TTS ──
@@ -311,8 +389,16 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     }
     const text = String(args.text || '').trim();
     if (!text) throw new Error('合成文本不能为空');
+    if (!/^[a-f0-9]{16}$/.test(String(args.preparedId || ''))) throw new Error('非法 preparedId');
+    if (!/^\d{1,6}$/.test(String(args.partNumber))) throw new Error('非法 partNumber');
+    if (!/^\d{1,6}$/.test(String(args.segmentIndex))) throw new Error('非法 segmentIndex');
     const voice = args.voiceId || cfg.voice || undefined;
     const format = ['wav', 'mp3', 'pcm'].includes(cfg.format) ? cfg.format : 'wav';
+    const speed = args.speed ?? 1;
+    if (format === 'pcm' && Math.abs(speed - 1) > 0.01) {
+      // 裸 pcm 无头信息，atempo 无法直接处理
+      throw new Error('PCM 格式不支持变速，请在语音设置中改用 wav/mp3 或将语速设为 1');
+    }
     const messages: Array<{ role: string; content: string }> = [];
     if (cfg.style?.trim()) messages.push({ role: 'user', content: cfg.style.trim() });
     messages.push({ role: 'assistant', content: text });
@@ -341,8 +427,8 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     const dir = path.join(
       mediaRoot,
       'voices',
-      isSafePathSegment(args.preparedId || 'default') ? args.preparedId : 'default',
-      `part_${String(args.partNumber).padStart(3, '0').replace(/\D/g, '0')}`,
+      args.preparedId,
+      `part_${String(args.partNumber).padStart(3, '0')}`,
     );
     fs.mkdirSync(dir, { recursive: true });
     const seg = String(args.segmentIndex).padStart(3, '0');
@@ -351,14 +437,9 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     fs.writeFileSync(rawPath, Buffer.from(base64, 'base64'));
 
     let outputPath = rawPath;
-    const speed = args.speed ?? 1;
     if (Math.abs(speed - 1) > 0.01) {
-      outputPath = path.join(dir, `seg_${seg}.${ext === 'pcm' ? 'wav' : ext}`);
-      try {
-        await service.changeAudioSpeed(rawPath, speed, outputPath);
-      } catch {
-        outputPath = rawPath;
-      }
+      outputPath = path.join(dir, `seg_${seg}.${ext}`);
+      await service.changeAudioSpeed(rawPath, speed, outputPath);
     }
     return {
       outputPath,
@@ -366,8 +447,11 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     };
   });
 
-  // ── 上传包装（S3） ──
+  // ── 上传包装（S3）：仅限媒体目录内文件 ──
   ipcMain.handle('vp:upload-commentary-media', async (_e, filePath: string) => {
+    if (!isUnder(mediaRoot, filePath) || !fs.existsSync(filePath)) {
+      throw new Error('仅支持上传媒体目录内的文件');
+    }
     try {
       const { StorageService } = await import('./storage.service.js');
       const storage = new StorageService();
@@ -379,7 +463,7 @@ export function registerCommentaryIpcHandlers(mediaRoot: string): void {
     }
   });
 
-  // ── resolve local media（调试） ──
+  // ── 调试通道（dev-only）：暴露 token→绝对路径映射，勿在生产 UI 依赖 ──
   ipcMain.handle('vp:resolve-local-media', (_e, token: string) => ({
     absPath: resolveLocalMediaToken(token) || '',
   }));

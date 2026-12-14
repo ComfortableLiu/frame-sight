@@ -32,11 +32,7 @@ yarn test
 
 ### Test File Locations
 
-All 9 test files are in `apps/frontend/src/agent/`:
-- `llm/caller.test.ts`, `llm/contextManager.test.ts`
-- `orchestrator.test.ts`, `react/parser.test.ts`
-- `result/protocol.test.ts`, `taskStateMachine.test.ts`
-- `tools/dynamicScript.test.ts`, `tools/ffmpegFallback.test.ts`, `tools/registry.test.ts`, `tools/shared.test.ts`
+Vitest discovers `**/*.test.ts` from the repository root. Agent engine tests are in `apps/frontend/src/agent/`, report pipeline coverage is in `agent/report.test.ts`, session reducer coverage is in `apps/frontend/src/store/flowSlice.test.ts`, Agent UI keyboard and video-selection coverage is in `apps/frontend/src/modules/pages/agent/`, model config tests are in `apps/frontend/src/types/` and `apps/desktop/src/model-config.service.test.ts`, model protocol tests are in `apps/frontend/src/utils/`, media duration coverage is in `apps/desktop/src/video.service.test.ts`, report cache coverage is in `apps/desktop/src/report-cache.service.test.ts`, script type tests are in `apps/frontend/src/types/script.test.ts`, and shared-analysis integration coverage is in `apps/frontend/src/modules/commentary/sharedAnalysis.test.ts` and `apps/frontend/src/agent/tools/analysis.test.ts`.
 
 ## Architecture
 
@@ -68,9 +64,13 @@ Managed by `ToolRegistry` in `agent/tools/registry.ts` — a unified registry ha
 
 ### State Management
 
-Two Redux slices:
+Four Redux slices:
 - **flowSlice**: Agent chat sessions, task state, output dirs, LLM settings, with localStorage persistence
 - **modelConfigSlice**: Model platform configurations
+- **commentarySlice**: Commentary workflow state and generated artifacts
+- **analysisSlice**: Video-level analysis records shared across workflows, with `generating` restored as `queued`
+
+The analysis library (`modules/pages/AnalysisLibraryPage.tsx`) supports multi-select, two concurrent analysis jobs, cancellation, retries, and artifact viewing. `agent/analysisService.ts` coordinates the shared runner and desktop cache; Agent and commentary only consume `ready/partial` records. Their shared video source modal (`modules/pages/VideoSourceModal.tsx`) lets users select the latest usable record or upload a local video, with source-action errors shown inline.
 
 ### IPC Pattern
 
@@ -121,7 +121,7 @@ frame-sight/
 
 - Node.js >= 20
 - Yarn 4 via corepack (`corepack enable`)
-- FFmpeg in system PATH or via `FFMPEG_PATH` env var
+- FFmpeg/FFprobe are **bundled**: root `postinstall` (`scripts/setup-ffmpeg.mjs`) downloads full-featured binaries (libass + libfreetype + arnndn, ffmpeg-static b6.0 builds via npmmirror with GitHub fallback) into `apps/desktop/vendor/bin/` (gitignored). Resolution order in `apps/desktop/src/ffmpeg-bin.ts`: `FFMPEG_PATH`/`FFPROBE_PATH` env → bundled vendor/bin (or `resourcesPath/bin` when packaged) → optional `ffmpeg-static`/`ffprobe-static` npm packages → system PATH
 - Electron binary (use `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/` for China region)
 
 ## Important Notes

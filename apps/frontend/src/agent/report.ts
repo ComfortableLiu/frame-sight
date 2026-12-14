@@ -23,20 +23,20 @@ function computeSegmentSeconds(totalDuration: number): number {
 }
 
 /** 读取本地 SRT 缓存（按文件路径+大小），未命中返回 null。 */
-async function readCachedSrt(videoPath: string): Promise<string | null> {
+async function readCachedSrt(videoPath: string, sessionId?: string): Promise<string | null> {
   try {
     const size = (await window.viewPoint.statFile(videoPath))?.size ?? 0;
-    const cached = await window.viewPoint.getSrtCache({ filePath: videoPath, size });
+    const cached = await window.viewPoint.getSrtCache({ filePath: videoPath, size, sessionId });
     if (cached?.hit && cached.srt) return cached.srt;
   } catch { /* 缓存读取失败不影响正常流程 */ }
   return null;
 }
 
 /** 写入本地 SRT 缓存。 */
-async function writeCachedSrt(videoPath: string, srt: string): Promise<void> {
+async function writeCachedSrt(videoPath: string, srt: string, sessionId?: string): Promise<void> {
   try {
     const size = (await window.viewPoint.statFile(videoPath))?.size ?? 0;
-    await window.viewPoint.saveSrtCache({ filePath: videoPath, size, srt });
+    await window.viewPoint.saveSrtCache({ filePath: videoPath, size, srt, sessionId });
   } catch { /* 缓存写入失败忽略 */ }
 }
 
@@ -47,11 +47,15 @@ export async function generateSrtWithRetry(
   videoPath: string,
   signal?: AbortSignal,
   uploadToObjectStorage?: (filePath: string) => Promise<{ objectUrl: string; error?: string }>,
+  force = false,
+  sessionId?: string,
 ): Promise<string> {
-  const cached = await readCachedSrt(videoPath);
+  throwIfAborted(signal);
+  const cached = force ? null : await readCachedSrt(videoPath, sessionId);
   if (cached) return cached;
   const srt = await generateSrtWithRetryUncached(caller, endpoint, videoPath, signal, uploadToObjectStorage);
-  await writeCachedSrt(videoPath, srt);
+  throwIfAborted(signal);
+  await writeCachedSrt(videoPath, srt, sessionId);
   return srt;
 }
 
@@ -69,6 +73,7 @@ async function generateSrtWithRetryUncached(
       if (srt && srt.trim()) return srt;
       throw new Error('SRT 为空');
     } catch (err) {
+      if (isAbortError(err)) throw err;
       lastErr = err instanceof Error ? err : new Error(String(err));
     }
   }
@@ -99,6 +104,7 @@ async function generateSrtOnce(
       const srt = await callTranscriptionEndpoint(endpoint, audioPath, signal);
       if (srt && srt.trim()) return srt;
     } catch (err) {
+      if (isAbortError(err)) throw err;
       console.warn('/audio/transcriptions 失败，回退到多模态 chat:', err);
     }
 
@@ -229,166 +235,302 @@ function joinUrl(base: string, suffix: string): string {
 }
 
 export type ReportPhase = '分离音频' | '音频拆分' | '语音识别' | '字幕合成' | '视频拆分' | '视频分析' | '合并报告';
+export type ReportSegmentStatus = 'pending' | 'running' | 'retrying' | 'success' | 'failed';
 
 export interface ReportProgress {
   phase: ReportPhase;
   current: number;
   total: number;
   detail?: string;
+  segmentIndex?: number;
+  segmentStatus?: ReportSegmentStatus;
+  attempt?: number;
+  error?: string;
 }
 
-/**
- * 结构化报告生成：SRT 转写 → 按相同时间边界拆分视频（360P、去音轨）→
- * 视频分段上传用户配置的对象存储（S3），每段以【视频 URL + 对应时段 SRT 文本】
- * 交给支持视频的模型分析 → 合并为结构化报告。
- * 单段视频切割/上传/分析失败时回退该段纯 SRT 文本分析（原因写入报告末尾，不静默）；
- * 分段失败与合并失败均有兜底。
- */
-export async function generateStructuredReport(args: {
+export interface ReportSegmentFailure {
+  index: number;
+  startSec: number;
+  endSec: number;
+  error: string;
+  attempts: number;
+}
+
+export interface ReportSegmentVideo {
+  url: string | null;
+  error?: string;
+}
+
+export interface ReportRunSnapshot {
+  videoPath: string;
+  durationSeconds: number;
+  srt: string;
+  segments: SrtSegment[];
+  segmentVideos: ReportSegmentVideo[];
+  analyses: string[];
+  segmentErrors: Array<string | undefined>;
+  videoFallbacks: Array<string | undefined>;
+  attempts: number[];
+}
+
+export interface StructuredReportResult {
+  srt: string;
+  report: string;
+  snapshot: ReportRunSnapshot;
+  failedSegments: ReportSegmentFailure[];
+}
+
+export interface GenerateStructuredReportArgs {
   textCaller: LlmCaller;
   textEndpoint: LlmEndpoint;
   videoCaller: LlmCaller;
   videoPath: string;
+  sessionId?: string;
   durationSeconds: number | null;
+  srtText?: string;
+  forceSrt?: boolean;
   signal?: AbortSignal;
   onProgress?: (p: ReportProgress) => void;
   uploadToObjectStorage?: (filePath: string) => Promise<{ objectUrl: string; error?: string }>;
-}): Promise<{ srt: string; report: string }> {
-  const { textCaller, videoCaller, videoPath, durationSeconds, signal, onProgress } = args;
-
-  // ── SRT 转写阶段：分离音频 → 音频拆分 → 语音识别 → 字幕合成 ──
-  const srt = await transcribeSrtStage(args);
-
-  // durationSeconds 可能因调用方时序问题为 null，此处兜底探测，否则无法切分视频段
-  const total = durationSeconds ?? (await window.viewPoint.getMediaDuration(videoPath)) ?? 0;
-  const segmentSeconds = computeSegmentSeconds(total);
-  let segments = splitSrtByTime(srt, total, segmentSeconds);
-  // 段数上限：超出则按段数均匀扩大段长（完整覆盖时间线，不丢段）
-  if (segments.length > MAX_SEGMENTS) {
-    segments = splitSrtByTime(srt, total, Math.ceil(total / MAX_SEGMENTS));
-  }
-  const errors: string[] = [];
-  /** 视频画面分析被回退的原因（去重），最终写入报告，避免静默回退 */
-  const videoFallbacks = new Set<string>();
-
-  // ── 第一阶段：全部切分（360P、无音轨）并上传 S3 ──
-  const segVideos: Array<{ url: string | null; error?: string }> = [];
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    onProgress?.({
-      phase: '视频拆分',
-      current: i + 1,
-      total: segments.length,
-      detail: `${formatTime(seg.startSec)}-${formatTime(seg.endSec)}`,
-    });
-    const segVideo = await tryGetSegmentVideoUrl(videoPath, seg, i, args.uploadToObjectStorage);
-    if (!segVideo.url && segVideo.error) videoFallbacks.add(segVideo.error);
-    segVideos.push(segVideo);
-  }
-
-  // ── 第二阶段：并发 4 路分析（结果按下标回填，保持段顺序） ──
-  const analyses: string[] = new Array(segments.length);
-  const CONCURRENCY = Math.min(4, segments.length);
-  let nextIndex = 0;
-  let completed = 0;
-  const worker = async () => {
-    while (nextIndex < segments.length) {
-      if (signal?.aborted) break;
-      const i = nextIndex++;
-      const seg = segments[i];
-      const detail = `${formatTime(seg.startSec)}-${formatTime(seg.endSec)}`;
-      try {
-        analyses[i] = await analyzeOneSegment(
-          textCaller, videoCaller, seg, i, segments.length, segVideos[i].url,
-          (reason) => videoFallbacks.add(reason), signal,
-        );
-      } catch (err) {
-        // 单段失败不阻断整体
-        errors.push(`段 ${i + 1} 分析失败: ${err instanceof Error ? err.message : String(err)}`);
-        analyses[i] = `[段落 ${i + 1}（${detail}）分析失败]`;
-      }
-      completed += 1;
-      onProgress?.({ phase: '视频分析', current: completed, total: segments.length, detail });
-    }
-  };
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-
-  if (videoFallbacks.size) {
-    errors.push(
-      `部分分段未使用视频画面分析（已回退纯文本分析），原因：${[...videoFallbacks].join('；')}`,
-    );
-  }
-
-  onProgress?.({ phase: '合并报告', current: 0, total: 0 });
-  let report: string;
-  const joinedAnalyses = analyses.join('\n\n');
-  try {
-    report = await mergeReport(textCaller, analyses, signal);
-    // 合并结果被截断/流中断导致过短时，附全部分段详录保底，避免内容缺失
-    if (report.length < joinedAnalyses.length * 0.5) {
-      console.warn(`[report] 合并结果(${report.length}字)远小于分段总量(${joinedAnalyses.length}字)，附分段详录`);
-      report += `\n\n---\n\n## 分段详录（合并结果不完整，附全部分段分析）\n\n${joinedAnalyses}`;
-    }
-  } catch (err) {
-    // 合并失败：用各段分析拼接
-    report = `# 拉片报告（合并失败，仅分段）\n\n${joinedAnalyses}\n\n[合并错误: ${err instanceof Error ? err.message : String(err)}]`;
-  }
-  if (errors.length) {
-    report += `\n\n## 分析过程中的问题\n${errors.map((e) => `- ${e}`).join('\n')}`;
-  }
-  return { srt, report };
 }
 
-/**
- * SRT 转写阶段：优先命中本地 SRT 缓存；未命中时走实际转写（ASR 服务优先，
- * 未配置回退 generateSrtWithRetry），成功后写入缓存。
- */
-async function transcribeSrtStage(args: {
+export interface TranscribeSrtForReportArgs {
   textCaller: LlmCaller;
   textEndpoint: LlmEndpoint;
   videoPath: string;
+  sessionId?: string;
+  force?: boolean;
   signal?: AbortSignal;
   onProgress?: (p: ReportProgress) => void;
   uploadToObjectStorage?: (filePath: string) => Promise<{ objectUrl: string; error?: string }>;
-}): Promise<string> {
-  const cached = await readCachedSrt(args.videoPath);
+}
+
+export interface RetryStructuredReportSegmentsArgs extends GenerateStructuredReportArgs {
+  snapshot: ReportRunSnapshot;
+  segmentIndexes: number[];
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+}
+
+/** 独立生成或重新生成 SRT；force 只绕过读取缓存，成功后仍写入最新结果。 */
+export async function transcribeSrtForReport(args: TranscribeSrtForReportArgs): Promise<string> {
+  throwIfAborted(args.signal);
+  const cached = args.force ? null : await readCachedSrt(args.videoPath, args.sessionId);
   if (cached) {
     args.onProgress?.({ phase: '字幕合成', current: 0, total: 0, detail: '命中缓存' });
     return cached;
   }
   const srt = await transcribeSrtStageUncached(args);
-  await writeCachedSrt(args.videoPath, srt);
+  throwIfAborted(args.signal);
+  await writeCachedSrt(args.videoPath, srt, args.sessionId);
   return srt;
 }
 
-/**
- * SRT 实际转写：优先走设置中启用的 ASR 服务（细粒度进度，失败按现有策略重试）；
- * 未配置 ASR 时回退 generateSrtWithRetry（Whisper 端点/多模态），上报粗粒度进度。
- */
-async function transcribeSrtStageUncached(args: {
-  textCaller: LlmCaller;
-  textEndpoint: LlmEndpoint;
-  videoPath: string;
-  signal?: AbortSignal;
-  onProgress?: (p: ReportProgress) => void;
-  uploadToObjectStorage?: (filePath: string) => Promise<{ objectUrl: string; error?: string }>;
-}): Promise<string> {
+/** 生成结构化报告，并返回本次内存快照供失败段精确重试。 */
+export async function generateStructuredReport(
+  args: GenerateStructuredReportArgs,
+): Promise<StructuredReportResult> {
+  throwIfAborted(args.signal);
+  const srt = args.srtText ?? await transcribeSrtForReport({ ...args, force: args.forceSrt });
+  throwIfAborted(args.signal);
+  const total = args.durationSeconds ?? (await window.viewPoint.getMediaDuration(args.videoPath)) ?? 0;
+  throwIfAborted(args.signal);
+  const segmentSeconds = computeSegmentSeconds(total);
+  let segments = splitSrtByTime(srt, total, segmentSeconds);
+  if (segments.length > MAX_SEGMENTS) {
+    segments = splitSrtByTime(srt, total, Math.ceil(total / MAX_SEGMENTS));
+  }
+  const snapshot: ReportRunSnapshot = {
+    videoPath: args.videoPath,
+    durationSeconds: total,
+    srt,
+    segments,
+    segmentVideos: segments.map(() => ({ url: null })),
+    analyses: new Array(segments.length).fill(''),
+    segmentErrors: new Array(segments.length).fill(undefined),
+    videoFallbacks: new Array(segments.length).fill(undefined),
+    attempts: new Array(segments.length).fill(0),
+  };
+  const indexes = segments.map((_, index) => index);
+  await prepareSegmentVideos(args, snapshot, indexes, false);
+  await analyzeSnapshotSegments(args, snapshot, indexes, false);
+  return finalizeStructuredReport(args, snapshot);
+}
+
+/** 仅重试指定分段；其他段的视频 URL、分析和错误状态保持原样。 */
+export async function retryStructuredReportSegments(
+  args: RetryStructuredReportSegmentsArgs,
+): Promise<StructuredReportResult> {
+  throwIfAborted(args.signal);
+  if (args.snapshot.videoPath !== args.videoPath) throw new Error('分段快照不属于当前视频');
+  const segmentIndexes = [...new Set(args.segmentIndexes)].filter(
+    (index) => Number.isInteger(index) && index >= 0 && index < args.snapshot.segments.length,
+  );
+  if (!segmentIndexes.length) throw new Error('没有可重试的分段');
+  const snapshot: ReportRunSnapshot = {
+    ...args.snapshot,
+    segments: [...args.snapshot.segments],
+    segmentVideos: args.snapshot.segmentVideos.map((item) => ({ ...item })),
+    analyses: [...args.snapshot.analyses],
+    segmentErrors: [...args.snapshot.segmentErrors],
+    videoFallbacks: [...args.snapshot.videoFallbacks],
+    attempts: [...args.snapshot.attempts],
+  };
+  await prepareSegmentVideos(args, snapshot, segmentIndexes, true);
+  await analyzeSnapshotSegments(args, snapshot, segmentIndexes, true);
+  return finalizeStructuredReport(args, snapshot);
+}
+
+async function prepareSegmentVideos(
+  args: GenerateStructuredReportArgs,
+  snapshot: ReportRunSnapshot,
+  indexes: number[],
+  retry: boolean,
+): Promise<void> {
+  let completed = 0;
+  for (const index of indexes) {
+    throwIfAborted(args.signal);
+    if (retry && snapshot.segmentVideos[index]?.url) continue;
+    const seg = snapshot.segments[index];
+    const detail = `${formatTime(seg.startSec)}-${formatTime(seg.endSec)}`;
+    args.onProgress?.({
+      phase: '视频拆分',
+      current: completed + 1,
+      total: indexes.length,
+      detail,
+      segmentIndex: index,
+      segmentStatus: retry ? 'retrying' : 'running',
+      attempt: snapshot.attempts[index] + 1,
+    });
+    const segVideo = await tryGetSegmentVideoUrl(args.videoPath, seg, index, args.uploadToObjectStorage);
+    throwIfAborted(args.signal);
+    snapshot.segmentVideos[index] = segVideo;
+    snapshot.videoFallbacks[index] = !segVideo.url && segVideo.error ? segVideo.error : undefined;
+    completed += 1;
+  }
+}
+
+async function analyzeSnapshotSegments(
+  args: GenerateStructuredReportArgs,
+  snapshot: ReportRunSnapshot,
+  indexes: number[],
+  retry: boolean,
+): Promise<void> {
+  let nextIndex = 0;
+  let completed = 0;
+  const worker = async () => {
+    while (nextIndex < indexes.length) {
+      throwIfAborted(args.signal);
+      const index = indexes[nextIndex++];
+      const seg = snapshot.segments[index];
+      const detail = `${formatTime(seg.startSec)}-${formatTime(seg.endSec)}`;
+      snapshot.attempts[index] += 1;
+      snapshot.segmentErrors[index] = undefined;
+      args.onProgress?.({
+        phase: '视频分析',
+        current: completed,
+        total: indexes.length,
+        detail,
+        segmentIndex: index,
+        segmentStatus: retry ? 'retrying' : 'running',
+        attempt: snapshot.attempts[index],
+      });
+      try {
+        snapshot.analyses[index] = await analyzeOneSegment(
+          args.textCaller,
+          args.videoCaller,
+          seg,
+          index,
+          snapshot.segments.length,
+          snapshot.segmentVideos[index].url,
+          (reason) => { snapshot.videoFallbacks[index] = reason; },
+          args.signal,
+        );
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        const message = err instanceof Error ? err.message : String(err);
+        snapshot.segmentErrors[index] = message;
+        snapshot.analyses[index] = `[段落 ${index + 1}（${detail}）分析失败]`;
+      }
+      throwIfAborted(args.signal);
+      completed += 1;
+      args.onProgress?.({
+        phase: '视频分析',
+        current: completed,
+        total: indexes.length,
+        detail,
+        segmentIndex: index,
+        segmentStatus: snapshot.segmentErrors[index] ? 'failed' : 'success',
+        attempt: snapshot.attempts[index],
+        error: snapshot.segmentErrors[index],
+      });
+    }
+  };
+  const concurrency = Math.min(4, indexes.length);
+  await Promise.all(Array.from({ length: concurrency }, worker));
+}
+
+async function finalizeStructuredReport(
+  args: GenerateStructuredReportArgs,
+  snapshot: ReportRunSnapshot,
+): Promise<StructuredReportResult> {
+  throwIfAborted(args.signal);
+  const failedSegments = snapshot.segments.flatMap((seg, index) => {
+    const error = snapshot.segmentErrors[index];
+    return error ? [{ index, startSec: seg.startSec, endSec: seg.endSec, error, attempts: snapshot.attempts[index] }] : [];
+  });
+  const errors = failedSegments.map((seg) => `段 ${seg.index + 1} 分析失败: ${seg.error}`);
+  const videoFallbacks = [...new Set(snapshot.videoFallbacks.filter((item): item is string => Boolean(item)))];
+  if (videoFallbacks.length) {
+    errors.push(`部分分段未使用视频画面分析（已回退纯文本分析），原因：${videoFallbacks.join('；')}`);
+  }
+
+  args.onProgress?.({ phase: '合并报告', current: 0, total: 0 });
+  let report: string;
+  const joinedAnalyses = snapshot.analyses.join('\n\n');
+  try {
+    report = await mergeReport(args.textCaller, snapshot.analyses, args.signal);
+    throwIfAborted(args.signal);
+    if (report.length < joinedAnalyses.length * 0.5) {
+      console.warn(`[report] 合并结果(${report.length}字)远小于分段总量(${joinedAnalyses.length}字)，附分段详录`);
+      report += `\n\n---\n\n## 分段详录（合并结果不完整，附全部分段分析）\n\n${joinedAnalyses}`;
+    }
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    report = `# 拉片报告（合并失败，仅分段）\n\n${joinedAnalyses}\n\n[合并错误: ${err instanceof Error ? err.message : String(err)}]`;
+  }
+  if (errors.length) {
+    report += `\n\n## 分析过程中的问题\n${errors.map((e) => `- ${e}`).join('\n')}`;
+  }
+  return { srt: snapshot.srt, report, snapshot, failedSegments };
+}
+
+/** 实际转写：ASR 服务优先，未配置时回退通用 Whisper/多模态链路。 */
+async function transcribeSrtStageUncached(args: TranscribeSrtForReportArgs): Promise<string> {
   const { textCaller, textEndpoint, videoPath, signal, onProgress, uploadToObjectStorage } = args;
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    throwIfAborted(signal);
     try {
       const asrSrt = await transcribeViaRecognitionConfig(videoPath, signal, onProgress);
       if (asrSrt) return asrSrt;
       lastErr = null;
-      break; // 未配置 ASR：走通用转写
+      break;
     } catch (err) {
+      if (isAbortError(err)) throw err;
       lastErr = err instanceof Error ? err : new Error(String(err));
     }
   }
   if (lastErr) throw lastErr;
 
   onProgress?.({ phase: '分离音频', current: 0, total: 0 });
-  const pending = generateSrtWithRetry(textCaller, textEndpoint, videoPath, signal, uploadToObjectStorage);
+  const pending = generateSrtWithRetry(textCaller, textEndpoint, videoPath, signal, uploadToObjectStorage, args.force, args.sessionId);
   onProgress?.({ phase: '语音识别', current: 0, total: 0 });
   return pending;
 }
@@ -414,6 +556,7 @@ async function tryGetSegmentVideoUrl(
       window.viewPoint.deleteFile({ filePath: segPath }).catch(() => {});
     }
   } catch (err) {
+    if (isAbortError(err)) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`段 ${index + 1} 视频切割/上传失败，回退纯文本分析:`, msg);
     return { url: null, error: `视频切割/上传失败: ${msg.slice(0, 120)}` };
@@ -451,6 +594,7 @@ async function analyzeOneSegment(
   try {
     return await analyzeSegmentWithVideo(videoCaller, index, total, seg.startSec, seg.endSec, seg.text, videoUrl, signal);
   } catch (err) {
+    if (isAbortError(err)) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`段 ${index + 1} 视频分析失败，回退纯文本分析:`, msg);
     onVideoFallback(`视频模型分析失败: ${msg.slice(0, 120)}`);
@@ -491,7 +635,7 @@ async function analyzeSegmentWithVideo(
   return caller(messages as LlmMessage[], { signal });
 }
 
-interface SrtSegment {
+export interface SrtSegment {
   startSec: number;
   endSec: number;
   text: string;

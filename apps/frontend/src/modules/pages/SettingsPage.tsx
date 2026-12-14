@@ -6,10 +6,11 @@ import {
   setModelConfig,
   upsertPlatform,
   removePlatform,
-  setPlatformModels,
 } from '../../store/modelConfigSlice.js';
-import type { ModelCapabilities, ModelConfig, ModelPlatform, StorageConfig, VoiceConfigSnapshot, VoiceSynthesisConfig, VoiceRecognitionConfig } from '../../types/modelConfig.js';
+import type { ModelCapabilities, ModelConfig, ModelPlatform, ModelProvider, StorageConfig, VoiceConfigSnapshot, VoiceSynthesisConfig, VoiceRecognitionConfig } from '../../types/modelConfig.js';
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_VOICE_SYNTHESIS, DEFAULT_VOICE_RECOGNITION } from '../../types/modelConfig.js';
+import { isModelRefAvailable, reconcileModelConfig } from '../../types/modelConfig.js';
+import { buildModelListRequest } from '../../utils/modelProviders.js';
 import { PLATFORM_TEMPLATES } from '../../utils/llmModels.js';
 import { useRouter } from '../router/Router.js';
 import { cacheSave } from '../../store/index.js';
@@ -128,9 +129,9 @@ export function SettingsPage(): JSX.Element {
                   return;
                 }
                 try {
-                  const url = platform.apiBase.replace(/\/+$/, '') + '/models';
-                  const res = await fetch(url, {
-                    headers: { Authorization: `Bearer ${platform.apiKey}` },
+                  const request = buildModelListRequest(platform);
+                  const res = await fetch(request.url, {
+                    headers: request.headers,
                   });
                   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
                   const data = await res.json();
@@ -141,14 +142,13 @@ export function SettingsPage(): JSX.Element {
                     alert('API 返回了空模型列表');
                     return;
                   }
-                  dispatch(setPlatformModels({ platformId: platform.id, models }));
-                  // 同步到桌面端持久化
-                  persistConfig({
-                    ...(modelConfig ?? { platforms: [] }),
-                    platforms: (modelConfig?.platforms ?? []).map((p) =>
-                      p.id === platform.id ? { ...p, models } : p
-                    ),
-                  });
+                  const next = reconcileModelConfig(modelConfig ?? { platforms: [] }, platform.id, models);
+                  dispatch(setModelConfig(next));
+                  persistConfig(next);
+                  if (agentChatModelId && !isModelRefAvailable(agentChatModelId, next)) {
+                    dispatch(setAgentChatModel(''));
+                    cacheSave();
+                  }
                 } catch (err) {
                   alert(`同步失败: ${err instanceof Error ? err.message : String(err)}`);
                 }
@@ -197,6 +197,7 @@ function ModelTab({
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState('');
   const [apiBase, setApiBase] = useState('');
+  const [provider, setProvider] = useState<ModelProvider>('openai');
   const [syncing, setSyncing] = useState(false);
   const [apiKey, setApiKey] = useState('');
 
@@ -204,10 +205,10 @@ function ModelTab({
   const activeId = selectedId ?? platforms[0]?.id ?? null;
   const activePlatform = platforms.find((p) => p.id === activeId) ?? null;
 
-  const closeAdd = () => { setShowAdd(false); setName(''); setApiBase(''); setApiKey(''); };
+  const closeAdd = () => { setShowAdd(false); setName(''); setApiBase(''); setApiKey(''); setProvider('openai'); };
   const add = () => {
     if (!name) return;
-    const p: ModelPlatform = { id: crypto.randomUUID(), name, apiBase, apiKey, models: [], selectedModels: [], contextWindows: {} };
+    const p: ModelPlatform = { id: crypto.randomUUID(), name, apiBase, apiKey, provider, models: [], selectedModels: [], contextWindows: {} };
     onAdd(p);
     setSelectedId(p.id);
     closeAdd();
@@ -255,11 +256,22 @@ function ModelTab({
                 defaultValue=""
                 onChange={(e) => {
                   const tpl = PLATFORM_TEMPLATES.find((t) => t.name === e.target.value);
-                  if (tpl) { setName(tpl.name); setApiBase(tpl.apiBase); }
+                  if (tpl) { setName(tpl.name); setApiBase(tpl.apiBase); setProvider(tpl.provider); }
                 }}
               >
                 <option value="">选择模板快速填充…</option>
                 {PLATFORM_TEMPLATES.map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
+              </select>
+
+              <label className="field-label" htmlFor="model-provider">协议</label>
+              <select
+                id="model-provider"
+                className="form-field"
+                value={provider}
+                onChange={(e) => setProvider(e.target.value as ModelProvider)}
+              >
+                <option value="openai">OpenAI 兼容</option>
+                <option value="anthropic">Anthropic</option>
               </select>
 
               <label className="field-label">平台别名 <span className="field-required">*</span></label>
@@ -333,6 +345,7 @@ function ModelTab({
             </div>
 
             <div className="model-detail-info">
+              <span className="muted-text">协议: {activePlatform.provider === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容'}</span>
               <span className="muted-text">API: {activePlatform.apiBase || '未设置'}</span>
               <span className="muted-text">Key: {activePlatform.apiKey ? '••••••' : '未设置'}</span>
             </div>

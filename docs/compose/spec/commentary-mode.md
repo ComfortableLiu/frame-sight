@@ -6,15 +6,31 @@ branch: feat/commentary-mode
 commits: be9b479..03c747c
 ---
 
+> 2026-09-15 第二轮全量 review 修复（未提交，工作区改动）：见 Journey log 第二段。
+
 # 影视剧解说模式（normal 七步工作流）
 
 ## Report
 
 **What was built** — 在 Frame Sight 中落地与 Agent 模式共存的「影视剧解说」七步工作流：Agent 顶栏可进入解说模式，Step1 上传/压缩/S3 上传/多模态 SRT 与结构化报告（>600s 分段）/剧情拆解/抓眼钩子/分段脚本；Step2~5 裁剪、TTS 配音、合并烧字幕、拼接成片（BGM/水印/强制画幅）；Step6 封面与可拖拽文字；Step7 LLM 选点嵌入广告。主进程新增 local-media 协议、解说媒体服务与 IPC；状态落在 commentarySlice 并 localStorage 持久化。
 
-**Verification** — `yarn typecheck` PASS；`yarn test` PASS（94 tests / 12 files）；`yarn build` PASS。
+**Verification** — `yarn typecheck` PASS；`yarn test` PASS（188 tests / 24 files）；`yarn build` PASS。
 
 **Journey log** — 首版实现后独立 review 指出路径穿越、>600s 报告未分段、钩子零起点重试死代码、时间戳未归一、Step2/6/7 交互与契约缺口、成片取消无效、广告 A/V 错位等 critical，已在 03c747c 集中修复。上传侧适配为 S3（非 ViewPoint WOS）；Demucs 按 out-of-scope 仅保留 FFmpeg 路径。antd 5 仅包裹解说页 UI，Agent 页样式保持不变。
+
+第二轮全量 review（2026-09-15，约 50 项）已集中修复，要点：>600s 分段报告 prompt 注入全局时间范围（模型直接输出绝对时间）；换视频/重生成脚本/参数变更在 slice 层级联清空下游产物（含 preparedId 残留修复）；segment 增加 `mergedStatus/mergedError` 状态机、voice 增加 `generatedText` 快照（台词改动可检测）；Step2 微调改用源视频绝对时间基准、commentary 段禁用 endMs；Step1 取消按钮与 signal 全链路贯穿、一键生成断点续跑、JSON 解析失败重试、SRT 截断续写；Step5 批量取消中断循环、时间对齐改为级联失效并需重裁；Step6 预览坐标系与 drawtext 对齐（translate(-x%,-y%)）；Step7 文案变更清空旧广告语音、插入点统一秒数数字（prompt 与解析一致）；主进程取消 SIGKILL ffmpeg、compose 入口互斥、preparedId/partNumber 路径校验、clip 无音轨补静音 AAC、concat copy 失败回退重编码、local-media 启动重建映射、任意文件读写通道收敛白名单。新增 `runningTasks.ts` 跨页面任务占用标记；缓存加版本号与 beforeunload flush；入口恢复上次进度（`stepToRoute(currentStep)`）。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第三轮收尾（2026-09-15）：local-media 注册表持久化（`userData/local-media-registry.json`，mediaRoot 外的 advideo/bgm/image 注册项防抖落盘、启动回放并剔除失效项，重启后广告/封面/BGM 预览不再 404）；`mixBackgroundMusic` 无音轨主片改为仅取 BGM 链；字幕样式变更保留 mergedBase 底版，Step4 新增「仅重烧字幕」路径（跳过重裁+merge）；解说模块 75 处静态 `message/Modal` 迁移到 antd `App` 上下文（新增 `feedback.ts` bridge，工具函数走 holder）。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第四轮增强（2026-09-15）：Step1 生成过程全透明——`generateCommentaryScript` 全阶段埋点（`onStageEvent`，7 阶段 running/done/error/skipped + 进度/重试 message），各阶段中间产物经新增 IPC（`vp:write/list/read-step1-artifact`，`<mediaRoot>/cache/<preparedId>/step1/`）落盘：upload.json / srt.txt / report.md / plot.md / hooks.json / script_part_NNN.json / script.json；写盘失败不中断生成。新增 `Step1ProgressModal`：生成中实时展示阶段状态/耗时/产物展开/流式文本/取消按钮，关闭后生成继续可重开；完成后「查看中间产物」回看模式从磁盘列表读内容（>200KB 截断展示）。runQuick 仅在真正生成脚本时打开弹窗。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第八轮（2026-09-16）：预览布局统一——新建 `PreviewVideo.tsx`（video 元素贴合画面宽高比、居中、消除大黑条、骨架占位），替换 Step1/2/3/4/5/7 共 9 处独立预览（几何 overlay 依赖的微调 Modal/Step6/SubtitleStyleModal 不动）；Step4「全部合并」改名「全部合并（跳过已完成）」+ 完成时汇报完整合并/仅重烧/失败计数；`isVoiceStale` 对旧会话无 voiceId/speed 记录的配音不再误判陈旧。另修复第七轮引入的 SRT 浮点毫秒回归（toSrtTime 取整，时间轴曾被当文本烧进画面）。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第七轮（2026-09-16）：解说模式全逻辑对齐 view-point（四路对比约 60 项差异，保留 frame-sight 自有改进不回退）。字幕：切分算法移植（引号归一/引号感知标点断句/段尾标点剔除/超长句均分/引号超长句 \N 换行）、SRT 时长分配（minSeconds=0.5s 下限、末条强制对齐总时长）、字幕缓存 hash 纳入文件内容签名。Step1：SRT 原始 JSON 保留并注入下游 prompt（srt_raw.json 产物）、报告分段吸附 SRT cue 边界 + prompt 注入字幕块 + 产出中点吸附、video_url 加 fps:'2'、enableThinking 按模型接入、SRT 请求 modalities、分段并行+用户压缩档位、压缩参数探测钳制+换视频重置、prepare 复用前 statFile 校验+转码提示、钩子 1+5 重试、剧情拆解归一化、提示词缺失约束句补齐、一键生成合成全部 Part+真实进度轮询、Token 用量展示。Step2/3：片段画面对照卡、音色回显、微调 Modal 当前时间/跳结束点/保存并重裁、语速 tooltip、变速试听、状态 Tag 中文化。Step4/5：merge 写回 sourceStartMs/EndMs、时间对齐改为就地重裁并继续合成、人声强度滑块+去背景音预览、水印历史 chips。Step6/7：@font-face 真实字体预览、LLM 链接回显、广告 id+名称双匹配、音色回显、reset 保留用户资产。主进程：arnndn 模型内置 vendor/rnnoise-models/bd.rnnn（含校验，缺失即报错不静默）、BGM 渐强周期用真实时长、compose 预处理/裁切并发 ≤4、移动水印表达式逐字对齐+停靠轴抖动、clip URL 内容签名缓存穿透、压缩内容寻址缓存+参数钳制、probe 编码级判定、prepareSource in-flight 去重、merge/compose/cover/ad 输入存在性预检、字体递归扫描+.otc+previewUrl（font 前缀）、广告素材复制入受管目录、封面 drawtext enable 条件化+bold 双绘仿真、singleLine 剥控制字符。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第六轮（2026-09-16）：Step4 字幕样式弹窗升级为 WYSIWYG（参照 view-point 交互）：新建 `SubtitleStyleModal.tsx`——真实片段视频预览（mergedUrl > mergedBaseUrl > segmentUrl）、字幕 overlay 垂直拖拽定位（marginV 双向换算，预览 CSS 字号 = fontSize×1.5×缩放比，与主进程 force_style 真实倍率一致）、八方向 textShadow 描边模拟、样式本地 draft 保存才 dispatch（级联保留底版，「仅重烧字幕」直接生效）、预览文本用真实解说台词。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
+
+第五轮（2026-09-16）：内置完整版 ffmpeg/ffprobe——`scripts/setup-ffmpeg.mjs`（postinstall 钩子）从 npmmirror ffmpeg-static b6.0 镜像下载全功能二进制（含 libass subtitles、libfreetype drawtext、arnndn）到 `apps/desktop/vendor/bin/`（gitignored），新增 `ffmpeg-bin.ts` 统一解析（env → vendor/bin 或打包后 resourcesPath/bin → 可选 ffmpeg-static 包 → PATH 兜底），两个 video service 改用之；能力缺失报错文案改为指向内置版；真实烧录链路用内置二进制实测通过（中文字幕正常）。验证：`yarn typecheck` / `yarn test`（188）/ `yarn build` 全过。
 
 ## [S1] Problem
 

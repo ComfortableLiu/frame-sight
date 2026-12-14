@@ -1,4 +1,4 @@
-import type { LlmCallOptions, LlmCaller, LlmEndpoint, LlmMessage, LlmUsage } from '../types.js';
+import type { LlmCallOptions, LlmCaller, LlmContentPart, LlmEndpoint, LlmMessage, LlmUsage } from '../types.js';
 
 /** 默认请求超时（5 分钟），防永久挂起 */
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -80,6 +80,7 @@ export async function callLlmOnce(
   messages: LlmMessage[],
   options?: LlmCallOptions,
 ): Promise<string> {
+  if (endpoint.provider === 'anthropic') return callAnthropicOnce(endpoint, messages, options);
   const body = buildBody(endpoint, messages, options);
   const url = joinUrl(endpoint.apiBase, '/chat/completions');
 
@@ -124,6 +125,159 @@ export async function callLlmOnce(
   const text = typeof content === 'string' ? content : content ? JSON.stringify(content) : '';
   if (text) options?.onDelta?.(text);
   return text;
+}
+
+const ANTHROPIC_VERSION = '2023-06-01';
+const ANTHROPIC_DEFAULT_MAX_TOKENS = 8000;
+
+function toAnthropicText(content: string | LlmContentPart[]): string {
+  if (typeof content === 'string') return content;
+  return content.map((part) => {
+    if (part.type !== 'text') throw new Error('Anthropic 协议暂不支持视频输入，请使用文本分析模型或兼容的视频模型');
+    return part.text;
+  }).join('\n');
+}
+
+function buildAnthropicBody(endpoint: LlmEndpoint, messages: LlmMessage[], options?: LlmCallOptions) {
+  const system = messages
+    .filter((message) => message.role === 'system')
+    .map((message) => toAnthropicText(message.content))
+    .join('\n\n');
+  return {
+    model: endpoint.modelName,
+    system: system || undefined,
+    messages: messages.filter((message) => message.role !== 'system').map((message) => ({
+      role: message.role,
+      content: toAnthropicText(message.content),
+    })),
+    max_tokens: options?.maxTokens ?? ANTHROPIC_DEFAULT_MAX_TOKENS,
+    stream: true,
+  };
+}
+
+function reportAnthropicUsage(usage: { input_tokens?: number; output_tokens?: number }, options?: LlmCallOptions): void {
+  const promptTokens = usage.input_tokens ?? 0;
+  const completionTokens = usage.output_tokens ?? 0;
+  if (options?.onUsage && (promptTokens > 0 || completionTokens > 0)) {
+    options.onUsage({ promptTokens, completionTokens, totalTokens: promptTokens + completionTokens });
+  }
+}
+
+async function callAnthropicOnce(
+  endpoint: LlmEndpoint,
+  messages: LlmMessage[],
+  options?: LlmCallOptions,
+): Promise<string> {
+  let res: Response;
+  try {
+    res = await fetch(joinUrl(endpoint.apiBase, '/messages'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': endpoint.apiKey,
+        'anthropic-version': ANTHROPIC_VERSION,
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify(buildAnthropicBody(endpoint, messages, options)),
+      signal: mergeSignals(options?.signal),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw new Error('LLM 请求被取消或超时');
+    throw new Error(`LLM 网络请求失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(extractErrorMessage(res.status, text));
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('text/event-stream') || contentType.includes('stream')) {
+    return parseAnthropicStream(res, options);
+  }
+
+  let data: { content?: Array<{ type?: string; text?: string }>; usage?: { input_tokens?: number; output_tokens?: number } };
+  try {
+    data = await res.json();
+  } catch {
+    const text = await res.text().catch(() => '');
+    throw new Error(`LLM 响应非 JSON: ${text.slice(0, 200)}`);
+  }
+  reportAnthropicUsage(data.usage ?? {}, options);
+  const text = (data.content ?? [])
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('');
+  if (text) options?.onDelta?.(text);
+  return text;
+}
+
+async function parseAnthropicStream(res: Response, options?: LlmCallOptions): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('LLM 流式响应无 body');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let accumulated = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const chunk = JSON.parse(payload);
+          if (chunk.type === 'error' || chunk.error) {
+            throw new Error(chunk.error?.message || 'Anthropic 流式请求失败');
+          }
+          if (chunk.type === 'message_start') {
+            promptTokens = chunk.message?.usage?.input_tokens ?? 0;
+            completionTokens = chunk.message?.usage?.output_tokens ?? 0;
+            reportAnthropicUsage({ input_tokens: promptTokens, output_tokens: completionTokens }, options);
+            continue;
+          }
+          if (chunk.type === 'message_delta') {
+            completionTokens = chunk.usage?.output_tokens ?? completionTokens;
+            reportAnthropicUsage({ input_tokens: promptTokens, output_tokens: completionTokens }, options);
+            continue;
+          }
+          if (chunk.type === 'content_block_delta' && chunk.delta?.type === 'text_delta' && typeof chunk.delta.text === 'string') {
+            accumulated += chunk.delta.text;
+            options?.onDelta?.(accumulated);
+          }
+        } catch (err) {
+          if (err instanceof SyntaxError) continue;
+          throw err;
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      if (accumulated) return accumulated;
+      throw new Error('LLM 流式请求被取消或超时');
+    }
+    if (accumulated) {
+      console.warn('LLM 流式中断，返回部分结果:', err);
+      return accumulated;
+    }
+    throw new Error(`LLM 流式读取失败: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!accumulated) console.warn('LLM 流式响应为空');
+  return accumulated;
 }
 
 function joinUrl(base: string, suffix: string): string {

@@ -61,7 +61,7 @@ function isWithinDir(target: string, base: string): boolean {
   return t === b || t.startsWith(b + '/');
 }
 
-export function createFfmpegFallbackTool(outputBaseDir: string): AgentTool {
+export function createFfmpegFallbackTool(outputBaseDir: string, runId?: string): AgentTool {
   return {
     name: 'ffmpeg_execute',
     displayName: 'FFmpeg 执行',
@@ -85,7 +85,7 @@ export function createFfmpegFallbackTool(outputBaseDir: string): AgentTool {
       if (!validation.valid) {
         return JSON.stringify({ ok: false, error: validation.error });
       }
-      const result = await window.viewPoint.ffmpegExecute({ args: cmdArgs });
+      const result = await window.viewPoint.ffmpegExecute({ args: cmdArgs, ...(runId ? { runId } : {}) });
       return JSON.stringify({
         ok: result.success,
         message: result.success ? 'FFmpeg 执行完成' : 'FFmpeg 执行失败',

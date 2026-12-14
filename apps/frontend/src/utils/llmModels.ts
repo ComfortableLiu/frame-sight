@@ -10,14 +10,17 @@ export interface PlatformTemplate {
   name: string;
   /** API base 建议 */
   apiBase: string;
+  /** 协议类型 */
+  provider: 'openai' | 'anthropic';
   /** 是否支持思考模式 */
   supportsThinking: boolean;
 }
 
 export const PLATFORM_TEMPLATES: PlatformTemplate[] = [
-  { name: 'bailian', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', supportsThinking: true },
-  { name: 'volcano', apiBase: 'https://ark.cn-beijing.volces.com/api/v3', supportsThinking: true },
-  { name: 'openai', apiBase: 'https://api.openai.com/v1', supportsThinking: true },
+  { name: 'bailian', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', provider: 'openai', supportsThinking: true },
+  { name: 'volcano', apiBase: 'https://ark.cn-beijing.volces.com/api/v3', provider: 'openai', supportsThinking: true },
+  { name: 'openai', apiBase: 'https://api.openai.com/v1', provider: 'openai', supportsThinking: true },
+  { name: 'anthropic', apiBase: 'https://api.anthropic.com/v1', provider: 'anthropic', supportsThinking: true },
 ];
 
 /** Agent 默认最大补全 token。 */

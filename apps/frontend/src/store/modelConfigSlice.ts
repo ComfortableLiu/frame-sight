@@ -1,5 +1,6 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 import type { ModelConfig, ModelPlatform } from '../types/modelConfig.js';
+import { reconcilePlatformModels } from '../types/modelConfig.js';
 
 export interface ModelConfigState {
   config: ModelConfig;
@@ -36,8 +37,10 @@ const modelConfigSlice = createSlice({
       state,
       action: PayloadAction<{ platformId: string; models: string[] }>,
     ) {
-      const p = state.config.platforms.find((x) => x.id === action.payload.platformId);
-      if (p) p.models = action.payload.models;
+      const index = state.config.platforms.findIndex((x) => x.id === action.payload.platformId);
+      if (index >= 0) {
+        state.config.platforms[index] = reconcilePlatformModels(state.config.platforms[index], action.payload.models);
+      }
     },
     setContextWindow(
       state,

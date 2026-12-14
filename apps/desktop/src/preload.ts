@@ -6,6 +6,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 const api = {
   // ── Agent 专用 ──
   ffmpegExecute: (args: unknown) => ipcRenderer.invoke('vp:ffmpegExecute', args),
+  ffmpegCancel: (runId: unknown) => ipcRenderer.invoke('vp:ffmpegCancel', runId),
   writeTempFile: (payload: unknown) => ipcRenderer.invoke('vp:writeTempFile', payload),
   ensureAgentOutputDir: (payload: unknown) => ipcRenderer.invoke('vp:ensureAgentOutputDir', payload),
   deleteAgentOutputDir: (payload: unknown) => ipcRenderer.invoke('vp:deleteAgentOutputDir', payload),
@@ -25,6 +26,7 @@ const api = {
   getSrtCache: (payload: unknown) => ipcRenderer.invoke('vp:getSrtCache', payload),
   saveSrtCache: (payload: unknown) => ipcRenderer.invoke('vp:saveSrtCache', payload),
   clearReportCache: (payload: unknown) => ipcRenderer.invoke('vp:clearReportCache', payload),
+  clearStructuredReportCache: (payload: unknown) => ipcRenderer.invoke('vp:clearStructuredReportCache', payload),
   deleteFile: (payload: unknown) => ipcRenderer.invoke('vp:deleteFile', payload),
 
   // ── 通用 ──
@@ -65,6 +67,9 @@ const api = {
   extractAudioToWav: (inputPath: string) => ipcRenderer.invoke('vp:extract-audio-to-wav', inputPath),
   compressVideoForUpload: (args: unknown) => ipcRenderer.invoke('vp:compress-video-for-upload', args),
   changeAudioSpeed: (args: unknown) => ipcRenderer.invoke('vp:change-audio-speed', args),
+  writeStep1Artifact: (args: unknown) => ipcRenderer.invoke('vp:write-step1-artifact', args),
+  listStep1Artifacts: (args: unknown) => ipcRenderer.invoke('vp:list-step1-artifacts', args),
+  readStep1Artifact: (args: unknown) => ipcRenderer.invoke('vp:read-step1-artifact', args),
   composePartVideoEx: (args: unknown) => ipcRenderer.invoke('vp:compose-part-video', args),
   composeProgressStatus: () => ipcRenderer.invoke('vp:compose-progress-status'),
   composeProgressCancel: () => ipcRenderer.invoke('vp:compose-progress-cancel'),

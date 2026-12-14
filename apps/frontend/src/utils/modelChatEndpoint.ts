@@ -1,6 +1,7 @@
 import type { LlmEndpoint } from '../agent/types.js';
 import type { ModelConfig, ModelPlatform } from '../types/modelConfig.js';
 import { DEFAULT_CONTEXT_WINDOW } from '../types/modelConfig.js';
+import { getModelProvider } from './modelProviders.js';
 
 const SEP = '::';
 
@@ -52,6 +53,7 @@ export function resolveModelChatEndpoint(
     apiBase: platform.apiBase,
     apiKey: platform.apiKey,
     modelName: parsed.modelName,
+    provider: getModelProvider(platform),
     supportsThinking: true,
     contextWindow: typeof contextWindow === 'number' ? contextWindow : undefined,
     platform: parsed.platform,

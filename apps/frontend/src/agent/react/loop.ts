@@ -241,6 +241,25 @@ export function selectFocusTodo(todos: TodoItem[]): TodoItem | null {
   return todos.find((t) => t.status === 'pending' || t.status === 'in_progress') ?? null;
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('Agent 任务已停止', 'AbortError');
+}
+
+async function waitForToolHandler(pending: Promise<string>, signal?: AbortSignal): Promise<string> {
+  if (!signal) return pending;
+  if (signal.aborted) throw abortReason(signal);
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 async function executeTool(
   name: string,
   args: Record<string, unknown>,
@@ -265,7 +284,8 @@ async function executeTool(
     toolDisplayName: tool.displayName,
   });
   try {
-    const output = await tool.handler(args, signal);
+    if (signal?.aborted) throw abortReason(signal);
+    const output = await waitForToolHandler(tool.handler(args, signal), signal);
     // 结构化报告协议：工具返回 { ok: false }（或旧字段 success: false）视为执行失败
     const parsed = parseToolReturn(output);
     if (parsed && (parsed.ok === false || parsed.success === false)) {
@@ -285,6 +305,7 @@ async function executeTool(
       audit: output ? tryExtractAudit(output) : undefined,
     };
   } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
     const message = err instanceof Error ? err.message : String(err);
     return {
       toolName: name,
@@ -369,6 +390,12 @@ export function applyTodoUpdates(
   return next;
 }
 
+function summarizeToolResult(output: string): string {
+  const parsed = output ? parseToolReturn(output) : null;
+  const text = parsed?.description || parsed?.message || parsed?.title || output || '已完成';
+  return text.replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
 function updateFocusAfterToolCall(
   todos: TodoItem[],
   toolName: string,
@@ -379,8 +406,7 @@ function updateFocusAfterToolCall(
   if (focusIdx < 0) return next;
   const focus = next[focusIdx];
   if (result.success) {
-    // 成功则标记 done
-    next[focusIdx] = { ...focus, status: 'done' };
+    next[focusIdx] = { ...focus, status: 'done', result: summarizeToolResult(result.output), lastError: undefined };
   } else {
     next[focusIdx] = {
       ...focus,

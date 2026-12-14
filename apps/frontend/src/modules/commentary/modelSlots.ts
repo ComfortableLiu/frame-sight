@@ -1,4 +1,4 @@
-import type { ModelConfig, ModelCapabilities } from '../../types/modelConfig.js';
+import type { ModelConfig, ModelCapabilities, ModelPlatform } from '../../types/modelConfig.js';
 import type { CommentaryLlmModels } from '../../store/commentarySlice.js';
 
 export type CommentaryModelSlot = keyof CommentaryLlmModels;
@@ -75,12 +75,52 @@ export interface ModelOption {
   value: string;
   capability?: ModelCapabilities;
   missingCapability?: boolean;
+  /** 当前值已失效/能力不匹配时的占位项 */
+  invalid?: boolean;
+}
+
+/** 未标注能力的模型统一按仅文本处理（下拉筛选与 fallback 判定共用口径）。 */
+export function getEffectiveCapabilities(caps: ModelCapabilities | undefined): ModelCapabilities {
+  return caps ?? { audio: false, video: false, image: false, text: true };
+}
+
+/** 能力判定：caps 为 undefined 时按仅文本处理。 */
+export function modelHasCapability(
+  caps: ModelCapabilities | undefined,
+  cap: ModelInputCapability,
+): boolean {
+  return getEffectiveCapabilities(caps)[cap];
+}
+
+export interface ModelSlotResolution {
+  status: 'ok' | 'missing' | 'empty';
+  platform?: string;
+  model?: string;
+  capability?: ModelCapabilities;
+}
+
+/** 校验 `平台::模型` 引用是否仍有效（平台存在且模型仍在勾选列表中）。 */
+export function resolveModelSlot(
+  ref: string,
+  platforms: ModelPlatform[] | undefined,
+): ModelSlotResolution {
+  const trimmed = (ref || '').trim();
+  if (!trimmed) return { status: 'empty' };
+  const sep = trimmed.indexOf('::');
+  const platform = sep >= 0 ? trimmed.slice(0, sep) : '';
+  const model = sep >= 0 ? trimmed.slice(sep + 2) : trimmed;
+  const p = platforms?.find((x) => x.name === platform);
+  if (!p || !model || !(p.selectedModels || []).includes(model)) {
+    return { status: 'missing', platform, model };
+  }
+  return { status: 'ok', platform, model, capability: p.modelSettings?.[model]?.capabilities };
 }
 
 /** 只列出设置中勾选启用的模型，并按输入能力筛选。 */
 export function buildCapabilityFilteredOptions(
   config: ModelConfig | undefined,
   inputCapability: ModelInputCapability,
+  currentValue?: string,
 ): ModelOption[] {
   const out: ModelOption[] = [];
   for (const p of config?.platforms || []) {
@@ -89,17 +129,29 @@ export function buildCapabilityFilteredOptions(
     for (const m of models) {
       const caps = p.modelSettings?.[m]?.capabilities;
       // 未标注能力时：默认仅文本；音频/视频步骤不展示
-      const effectiveCaps = caps ?? { audio: false, video: false, image: false, text: true };
-      if (!effectiveCaps[inputCapability]) continue;
+      if (!modelHasCapability(caps, inputCapability)) continue;
       const capTag =
         inputCapability === 'audio' ? '音频' : inputCapability === 'video' ? '视频' : '文本';
       out.push({
         label: `${p.name} · ${m}（${capTag}）`,
         value: `${p.name}::${m}`,
-        capability: effectiveCaps,
+        capability: getEffectiveCapabilities(caps),
         missingCapability: !caps,
       });
     }
+  }
+  // 当前引用不在可选项中（平台删除/模型取消勾选/能力不符）时补占位项，避免下拉裸显原始字符串
+  const cur = (currentValue || '').trim();
+  if (cur && !out.some((o) => o.value === cur)) {
+    const r = resolveModelSlot(cur, config?.platforms);
+    out.unshift({
+      label:
+        r.status === 'missing'
+          ? `已失效：${cur}（请重新选择）`
+          : `能力不匹配：${cur}（请重新选择）`,
+      value: cur,
+      invalid: true,
+    });
   }
   return out;
 }

@@ -10,6 +10,7 @@ import {
 export type RouteName =
   | 'home'
   | 'agent'
+  | 'analysis'
   | 'settings'
   | 'commentary-step-1'
   | 'commentary-step-2'
@@ -48,22 +49,38 @@ export function stepToRoute(step: number): RouteName {
 export function RouterProvider({ children }: { children: React.ReactNode }): JSX.Element {
   const [route, setRoute] = useState<RouteEntry>({ name: DEFAULT_ROUTE });
   const stackRef = useRef<RouteEntry[]>([]);
+  const routeRef = useRef<RouteEntry>(route);
+  // 仅用于让 canBack 响应式
+  const [stackSize, setStackSize] = useState(0);
 
   const push = useCallback((name: RouteName) => {
-    stackRef.current.push(route);
-    setRoute({ name, from: route.name });
-  }, [route]);
+    const cur = routeRef.current;
+    // 同路由重复 push 不压栈
+    if (cur.name === name) return;
+    stackRef.current.push(cur);
+    const entry = { name, from: cur.name };
+    routeRef.current = entry;
+    setRoute(entry);
+    setStackSize(stackRef.current.length);
+  }, []);
 
   const replace = useCallback((name: RouteName) => {
-    setRoute({ name, from: route.name });
-  }, [route]);
+    const cur = routeRef.current;
+    const entry = { name, from: cur.name };
+    routeRef.current = entry;
+    setRoute(entry);
+  }, []);
 
   const back = useCallback(() => {
     const prev = stackRef.current.pop();
-    setRoute(prev ?? { name: DEFAULT_ROUTE });
+    const cur = routeRef.current;
+    const entry = { ...(prev ?? { name: DEFAULT_ROUTE }), from: cur.name };
+    routeRef.current = entry;
+    setRoute(entry);
+    setStackSize(stackRef.current.length);
   }, []);
 
-  const canBack = stackRef.current.length > 0;
+  const canBack = stackSize > 0;
 
   const value = useMemo<RouterCtx>(
     () => ({ route, push, replace, back, canBack }),

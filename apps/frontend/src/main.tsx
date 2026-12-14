@@ -11,6 +11,7 @@ import zhCN from 'antd/locale/zh_CN';
 import { store, cacheLoad } from './store/index.js';
 import { RouterProvider, useRouter } from './modules/router/Router.js';
 import { AgentPage } from './modules/pages/AgentPage.js';
+import { AnalysisLibraryPage } from './modules/pages/AnalysisLibraryPage.js';
 import { SettingsPage } from './modules/pages/SettingsPage.js';
 import { HomePage } from './modules/pages/HomePage.js';
 import { CommentaryLayout } from './modules/commentary/CommentaryLayout.js';
@@ -37,6 +38,8 @@ function AppRouter(): JSX.Element {
       return <SettingsPage />;
     case 'agent':
       return <AgentPage />;
+    case 'analysis':
+      return <AnalysisLibraryPage />;
     case 'home':
     default:
       return <HomePage />;

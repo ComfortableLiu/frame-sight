@@ -142,6 +142,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
           endMs: seg.endMs,
           outputPath: clipPath,
           originalClipVolume: ORIGINAL_CLIP_VOLUME,
+          ...(deps.runId ? { runId: deps.runId } : {}),
         });
         if (!res.success || !res.outputPath) {
           return JSON.stringify({ ok: false, error: res.error ?? '裁剪失败' });
@@ -151,6 +152,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       const composeRes = await window.viewPoint.composePartVideo({
         segments: clipPaths.map((p, i) => ({ clipPath: p, startMs: aligned[i].startMs, endMs: aligned[i].endMs })),
         outputPath,
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       if (!composeRes.success || !composeRes.outputPath) {
         return JSON.stringify({ ok: false, error: composeRes.error ?? '拼接失败' });
@@ -177,6 +179,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       const noise = num(args, 'noiseTolerance', -30);
       const detect = await window.viewPoint.ffmpegExecute({
         args: ['-i', deps.videoPath, '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const silences = extractSilenceSegments(detect.stderr);
       const srtCues = cues();
@@ -209,6 +212,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
           endMs: seg.endMs,
           outputPath: clipPath,
           originalClipVolume: ORIGINAL_CLIP_VOLUME,
+          ...(deps.runId ? { runId: deps.runId } : {}),
         });
         if (!res.success || !res.outputPath) {
           return JSON.stringify({ ok: false, error: res.error ?? '裁剪失败' });
@@ -218,6 +222,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       const composeRes = await window.viewPoint.composePartVideo({
         segments: clipPaths.map((p, i) => ({ clipPath: p, startMs: aligned[i].startMs, endMs: aligned[i].endMs })),
         outputPath,
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       if (!composeRes.success || !composeRes.outputPath) {
         return JSON.stringify({ ok: false, error: composeRes.error ?? '拼接失败' });
@@ -256,6 +261,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
           '-c:a', 'copy',
           outputPath,
         ],
+        ...(deps.runId ? { runId: deps.runId } : {}),
       });
       if (!result.success) {
         return JSON.stringify({ ok: false, error: result.stderr.slice(0, 500) });
@@ -301,6 +307,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
             '-loop', '0',
             outputPath,
           ],
+          ...(deps.runId ? { runId: deps.runId } : {}),
         });
         if (!result.success) return JSON.stringify({ ok: false, error: result.stderr.slice(0, 500) });
       } else {
@@ -310,6 +317,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
           endMs: aligned.endMs,
           outputPath,
           originalClipVolume: ORIGINAL_CLIP_VOLUME,
+          ...(deps.runId ? { runId: deps.runId } : {}),
         });
         if (!res.success) return JSON.stringify({ ok: false, error: res.error ?? '导出失败' });
       }
