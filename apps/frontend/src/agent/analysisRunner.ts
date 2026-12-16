@@ -22,7 +22,10 @@ interface TaskState<T = unknown> {
   input: AnalysisTaskInput;
   controller: AbortController;
   generation: number;
+  /** 对外承诺的结果（deferred）：排队中/执行中/结束都会结算，调用方始终拿到真实结果 */
   promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
 }
 
 export class AnalysisRunner<T = unknown> {
@@ -47,12 +50,20 @@ export class AnalysisRunner<T = unknown> {
     if (existing) return existing.promise;
     const generation = (this.generations.get(input.id) ?? 0) + 1;
     this.generations.set(input.id, generation);
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
     const task: TaskState<T> = {
       id: input.id,
       input,
       controller: new AbortController(),
       generation,
-      promise: Promise.resolve(undefined as T),
+      promise,
+      resolve,
+      reject,
     };
     this.active.set(input.id, task);
     this.queue.push(input.id);
@@ -68,19 +79,25 @@ export class AnalysisRunner<T = unknown> {
     task.controller.abort();
     this.active.delete(id);
     this.started.delete(id);
+    // 排队中或执行中的任务都要结算，避免调用方 await 永远挂起
+    task.reject(new AnalysisCancelledError());
+    this.runNext();
   }
 
-  private run(task: TaskState<T>): Promise<T> {
-    return (async () => {
+  private run(task: TaskState<T>): void {
+    void (async () => {
       try {
         const result = await this.execute({ id: task.id, input: task.input, signal: task.controller.signal });
         if (!this.isCurrent(task)) throw new AnalysisCancelledError();
         this.onSuccess?.(task.id, result);
-        return result;
+        task.resolve(result);
       } catch (err) {
-        if (!this.isCurrent(task)) throw new AnalysisCancelledError();
+        if (!this.isCurrent(task)) {
+          task.reject(new AnalysisCancelledError());
+          return;
+        }
         this.onError?.(task.id, err);
-        throw err;
+        task.reject(err);
       } finally {
         if (this.active.get(task.id) === task) {
           this.active.delete(task.id);
@@ -103,7 +120,7 @@ export class AnalysisRunner<T = unknown> {
       const task = this.active.get(id);
       if (task) {
         this.started.add(id);
-        task.promise = this.run(task);
+        this.run(task);
       }
     }
   }

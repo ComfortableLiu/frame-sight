@@ -17,6 +17,7 @@ import {
   type ReportSegmentFailure,
 } from './report.js';
 import { createLlmCaller } from './llm/caller.js';
+import { createTokenUsageTracker } from './tokenUsage.js';
 import { AnalysisCancelledError, AnalysisRunner } from './analysisRunner.js';
 import { resolveModelChatEndpoint } from '../utils/modelChatEndpoint.js';
 import { formatDuration } from './benchmark.js';
@@ -67,19 +68,18 @@ async function executeAnalysis({ input, signal }: { id: string; input: AnalysisT
   if (!textEndpoint || !videoEndpoint) throw new Error('模型配置无效');
 
   updateRecord(record.id, { status: 'generating', error: null, progress: null, estimate: '', tokenUsage: null });
-  const usage = { promptTokens: 0, completionTokens: 0 };
-  const trackUsage = (caller: ReturnType<typeof createLlmCaller>): ReturnType<typeof createLlmCaller> =>
-    async (messages, callOptions) => caller(messages, {
-      ...callOptions,
-      onUsage: (next) => {
-        usage.promptTokens += next.promptTokens;
-        usage.completionTokens += next.completionTokens;
-        updateRecord(record.id, { tokenUsage: { ...usage } });
-        callOptions?.onUsage?.(next);
+  // 流式多帧 usage 是同一调用的累计值，由 tracker 按「每调用取最新」入账，避免重复累加
+  const tokenTracker = createTokenUsageTracker((stats) => {
+    updateRecord(record.id, {
+      tokenUsage: {
+        promptTokens: stats.promptTokens,
+        completionTokens: stats.completionTokens,
+        cachedPromptTokens: stats.cacheReported ? stats.cachedPromptTokens : undefined,
       },
     });
-  const textCaller = trackUsage(createLlmCaller(textEndpoint));
-  const videoCaller = trackUsage(createLlmCaller(videoEndpoint));
+  });
+  const textCaller = tokenTracker.wrap(createLlmCaller(textEndpoint));
+  const videoCaller = tokenTracker.wrap(createLlmCaller(videoEndpoint));
   const timing = { phase: '', startTs: 0 };
   const onProgress = (progress: ReportProgress) => {
     if (signal.aborted) return;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { AgentChatMessage } from '../../store/flowSlice.js';
 import { parseResultPayload, type ResultButton, type MediaItem } from '../../agent/index.js';
@@ -11,9 +11,36 @@ interface MessageViewProps {
   onOpenTool?: (message: AgentChatMessage) => void;
 }
 
-export function MessageView({ message, onOpenTarget, onOpenTool }: MessageViewProps): JSX.Element {
+export const MessageView = memo(function MessageView({ message, onOpenTarget, onOpenTool }: MessageViewProps): JSX.Element {
   const [previewMedia, setPreviewMedia] = useState<MediaItem | null>(null);
-  const payload = parseResultPayload(message.content);
+
+  if (message.isStatusMessage) {
+    return <div className="msg-status">{message.content}</div>;
+  }
+
+  if (message.isStepMessage) {
+    return (
+      <button
+        type="button"
+        className={`msg msg-step msg-step-button ${message.cancelled ? 'cancelled' : ''}`}
+        onClick={() => onOpenTool?.(message)}
+        aria-label={`查看工具调用详情：${message.toolCallName ?? message.content}`}
+      >
+        <span>
+          <span className={`tool-badge ${message.toolCallResult?.success ? 'success' : 'error'}`}>
+            {message.toolCallResult?.success ? '✓' : '✗'}
+          </span>
+          <code>{message.content}</code>
+        </span>
+        {message.toolCallArgs && (
+          <span className="msg-step-args">{JSON.stringify(message.toolCallArgs).slice(0, 120)}</span>
+        )}
+      </button>
+    );
+  }
+
+  // 仅助手消息可能携带 agent_result 载荷；状态/步骤消息已在上方返回
+  const payload = message.role === 'assistant' ? parseResultPayload(message.content) : null;
 
   const handleButton = (btn: ResultButton) => {
     if (btn.action === 'preview') {
@@ -110,7 +137,7 @@ export function MessageView({ message, onOpenTarget, onOpenTool }: MessageViewPr
       <ReactMarkdown>{message.content}</ReactMarkdown>
     </div>
   );
-}
+});
 
 export function stageToLabel(stage: AgentStage): string {
   switch (stage.kind) {

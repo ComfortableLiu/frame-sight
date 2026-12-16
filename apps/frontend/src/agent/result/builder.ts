@@ -80,7 +80,7 @@ export function parseToolReturn(output: string): ToolReturnPayload | null {
 }
 
 /**
- * 遍历工具结果 JSON，提取 wosUrl/finalUrl（兼容 objectUrl），去重生成 MediaItem。
+ * 遍历工具结果 JSON，提取 wosUrl/finalUrl（兼容 objectUrl、localUrl），去重生成 MediaItem。
  * 标题取工具返回的 title ?? message ?? 工具名。
  */
 export function extractMediaFromToolResults(toolResults: ToolCallResult[]): MediaItem[] {
@@ -93,19 +93,23 @@ export function extractMediaFromToolResults(toolResults: ToolCallResult[]): Medi
     for (const url of mediaUrlsOf(parsed, result.output)) {
       if (!url || seen.has(url)) continue;
       seen.add(url);
-      items.push({ title, url, type: guessType(url), fromTool: result.toolName });
+      // local-media:// token 无扩展名，优先用 outputPath 推断媒体类型
+      const typeSource = typeof parsed?.outputPath === 'string' && url.startsWith('local-media://')
+        ? parsed.outputPath
+        : url;
+      items.push({ title, url, type: guessType(typeSource), fromTool: result.toolName });
     }
   }
   return items;
 }
 
-/** 按规范提取媒体 URL：优先 wosUrl/finalUrl 字段，兼容 objectUrl，兜底正则扫描。 */
+/** 按规范提取媒体 URL：优先 wosUrl/finalUrl 字段，兼容 objectUrl/localUrl，兜底正则扫描。 */
 function mediaUrlsOf(parsed: ToolReturnPayload | null, rawOutput: string): string[] {
   if (parsed) {
     const urls: string[] = [];
-    for (const key of ['wosUrl', 'finalUrl', 'objectUrl'] as const) {
+    for (const key of ['wosUrl', 'finalUrl', 'objectUrl', 'localUrl'] as const) {
       const v = parsed[key];
-      if (typeof v === 'string' && /^https?:\/\//.test(v)) urls.push(v);
+      if (typeof v === 'string' && (/^https?:\/\//.test(v) || v.startsWith('local-media://'))) urls.push(v);
     }
     if (urls.length) return urls;
   }

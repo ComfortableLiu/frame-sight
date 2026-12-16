@@ -86,13 +86,30 @@ function escapeFilterPath(p: string): string {
     .replace(/:/g, '\\:');
 }
 
-async function uploadResult(filePath: string, deps: ToolRuntimeDeps): Promise<{ objectUrl?: string; uploadError?: string }> {
+async function localPreviewUrl(filePath: string): Promise<string | undefined> {
   try {
-    const { objectUrl } = await deps.uploadToObjectStorage(filePath);
-    return { objectUrl };
+    const { url } = await window.viewPoint.registerLocalMedia({ filePath, prefix: 'agentout' });
+    return url || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function uploadResult(filePath: string, deps: ToolRuntimeDeps): Promise<{ objectUrl?: string; localUrl?: string; uploadError?: string }> {
+  try {
+    const res = await deps.uploadToObjectStorage(filePath);
+    if (res?.objectUrl) return { objectUrl: res.objectUrl };
+    // 未配置对象存储或上传失败时返回不抛异常而是 { objectUrl: '', error }，必须显式识别
+    return {
+      localUrl: await localPreviewUrl(filePath),
+      uploadError: res?.error || '上传未返回可用 URL',
+    };
   } catch (err) {
-    // 上传失败不阻断，返回本地路径供 LLM 决策
-    return { uploadError: err instanceof Error ? err.message : String(err) };
+    // 上传失败不阻断，返回本地预览 URL 供 LLM 决策
+    return {
+      localUrl: await localPreviewUrl(filePath),
+      uploadError: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -158,7 +175,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
         return JSON.stringify({ ok: false, error: composeRes.error ?? '拼接失败' });
       }
       const uploaded = await uploadResult(composeRes.outputPath, deps);
-      return JSON.stringify({ ok: true, message: '裁剪拼接完成', wosUrl: uploaded.objectUrl, outputPath: composeRes.outputPath, uploadError: uploaded.uploadError });
+      return JSON.stringify({ ok: true, message: '裁剪拼接完成', wosUrl: uploaded.objectUrl, localUrl: uploaded.localUrl, outputPath: composeRes.outputPath, uploadError: uploaded.uploadError });
     },
   };
 
@@ -178,7 +195,8 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       const minDuration = num(args, 'minDurationSec', 0.5);
       const noise = num(args, 'noiseTolerance', -30);
       const detect = await window.viewPoint.ffmpegExecute({
-        args: ['-i', deps.videoPath, '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
+        // -vn -sn 只解音频，跳过视频解码
+        args: ['-i', deps.videoPath, '-vn', '-sn', '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
         ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const silences = extractSilenceSegments(detect.stderr);
@@ -228,7 +246,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
         return JSON.stringify({ ok: false, error: composeRes.error ?? '拼接失败' });
       }
       const uploaded = await uploadResult(composeRes.outputPath, deps);
-      return JSON.stringify({ ok: true, message: '去静音完成', wosUrl: uploaded.objectUrl, outputPath: composeRes.outputPath, removedSilenceCount: silences.length, uploadError: uploaded.uploadError });
+      return JSON.stringify({ ok: true, message: '去静音完成', wosUrl: uploaded.objectUrl, localUrl: uploaded.localUrl, outputPath: composeRes.outputPath, removedSilenceCount: silences.length, uploadError: uploaded.uploadError });
     },
   };
 
@@ -258,6 +276,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
         args: [
           '-i', deps.videoPath,
           '-vf', `subtitles='${escapedPath}':force_style='FontSize=${fontSize},PrimaryColour=${fontColor}'`,
+          '-c:v', 'libx264', '-preset', 'veryfast',
           '-c:a', 'copy',
           outputPath,
         ],
@@ -268,9 +287,9 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       }
       try {
         const uploaded = await uploadResult(outputPath, deps);
-        return JSON.stringify({ ok: true, message: '字幕烧录完成', wosUrl: uploaded.objectUrl, outputPath, uploadError: uploaded.uploadError });
+        return JSON.stringify({ ok: true, message: '字幕烧录完成', wosUrl: uploaded.objectUrl, localUrl: uploaded.localUrl, outputPath, uploadError: uploaded.uploadError });
       } catch (err) {
-        return JSON.stringify({ ok: true, message: '字幕烧录完成（未上传）', outputPath, uploadError: err instanceof Error ? err.message : String(err) });
+        return JSON.stringify({ ok: true, message: '字幕烧录完成（未上传）', localUrl: await localPreviewUrl(outputPath), outputPath, uploadError: err instanceof Error ? err.message : String(err) });
       }
     },
   };
@@ -300,9 +319,10 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
       if (format === 'gif') {
         const result = await window.viewPoint.ffmpegExecute({
           args: [
-            '-i', deps.videoPath,
+            // -ss 置于 -i 之前走快速定位
             '-ss', (aligned.startMs / 1000).toString(),
-            '-to', (aligned.endMs / 1000).toString(),
+            '-i', deps.videoPath,
+            '-t', ((aligned.endMs - aligned.startMs) / 1000).toString(),
             '-vf', 'fps=10,scale=480:-1:flags=lanczos',
             '-loop', '0',
             outputPath,
@@ -322,7 +342,7 @@ export function createEditingTools(deps: ToolRuntimeDeps): AgentTool[] {
         if (!res.success) return JSON.stringify({ ok: false, error: res.error ?? '导出失败' });
       }
       const uploaded = await uploadResult(outputPath, deps);
-      return JSON.stringify({ ok: true, message: format === 'gif' ? 'GIF 导出完成' : '片段导出完成', wosUrl: uploaded.objectUrl, outputPath, format, uploadError: uploaded.uploadError });
+      return JSON.stringify({ ok: true, message: format === 'gif' ? 'GIF 导出完成' : '片段导出完成', wosUrl: uploaded.objectUrl, localUrl: uploaded.localUrl, outputPath, format, uploadError: uploaded.uploadError });
     },
   };
 

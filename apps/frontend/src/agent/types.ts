@@ -142,6 +142,8 @@ export interface ToolReturnPayload {
   wosUrl?: string;
   /** 备选媒体 URL */
   finalUrl?: string;
+  /** 本地产物预览 URL（local-media://，对象存储不可用时的兜底） */
+  localUrl?: string;
   /** SRT 字幕文本（仅 transcribe_audio） */
   srt?: string;
   /** 兼容旧字段 */
@@ -203,6 +205,8 @@ export interface LlmUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  /** 命中提示缓存的 token 数（OpenAI cached_tokens / Anthropic cache_read）；提供方未上报时缺省 */
+  cachedPromptTokens?: number;
 }
 
 export interface LlmEndpoint {
@@ -303,7 +307,7 @@ export interface ToolRuntimeDeps {
   outputBaseDir: string;
   durationSeconds: number | null;
   srtText?: string;
-  uploadToObjectStorage: (filePath: string) => Promise<{ objectUrl: string }>;
+  uploadToObjectStorage: (filePath: string) => Promise<{ objectUrl: string; error?: string }>;
   generateSrt: (videoPath: string, signal?: AbortSignal) => Promise<string>;
   /** 用于动态脚本工具隔离 */
   runId?: string;

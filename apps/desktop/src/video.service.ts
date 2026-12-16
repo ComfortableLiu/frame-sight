@@ -165,7 +165,8 @@ export class VideoService {
   }
 
   async probeVideoQuality(filePath: string): Promise<VideoInfo> {
-    const res = await this.executeFfmpeg({ args: ['-i', filePath, '-f', 'null', '-'] });
+    // 只解 1s 读取流信息，避免整片解码
+    const res = await this.executeFfmpeg({ args: ['-i', filePath, '-t', '1', '-f', 'null', '-'] });
     const stderr = res.stderr;
     const duration = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/);
     const size = stderr.match(/Stream.*Video.*,?\s(\d+)x(\d+)/);
@@ -209,57 +210,16 @@ export class VideoService {
     return { success: res.success, outputPath: res.success ? outputPath : undefined, error: res.success ? undefined : summarizeFfmpegError(res.stderr) };
   }
 
-  /**
-   * 编码级可播性判定（对齐 view-point shouldGeneratePreviewProxy）：
-   * 容器白名单（mp4/webm/m4v/mov）+ 视频编码（h264/vp8/vp9/av1）+
-   * 音频编码（aac/mp3/opus/vorbis/flac/pcm_s16le，无音轨视为可播）；
-   * 探测失败保守返回需要转码
-   */
-  async shouldGeneratePreviewProxy(filePath: string, runId?: string): Promise<boolean> {
-    const ext = path.extname(filePath).toLowerCase();
-    if (!new Set(['.mp4', '.webm', '.m4v', '.mov']).has(ext)) return true;
-    try {
-      // 仅解 1s 用于读取流信息，避免整片解码
-      const res = await this.executeFfmpeg({
-        args: ['-hide_banner', '-i', filePath, '-t', '1', '-f', 'null', '-'],
-        timeoutMs: 30000,
-        ...(runId ? { runId } : {}),
-      });
-      const text = String(res.stderr || '').toLowerCase();
-      const videoCodec = (text.match(/video:\s*([a-z0-9_]+)/i)?.[1] || '').toLowerCase();
-      const audioCodec = (text.match(/audio:\s*([a-z0-9_]+)/i)?.[1] || '').toLowerCase();
-      const videoOk = new Set(['h264', 'vp8', 'vp9', 'av1']).has(videoCodec);
-      const audioOk =
-        !audioCodec ||
-        new Set(['aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le']).has(audioCodec);
-      return !(videoOk && audioOk);
-    } catch {
-      return true;
-    }
-  }
-
   async prepareSource(source: { filePath: string; runId?: string }): Promise<{
     preparedId: string;
     inputPath: string;
     durationSeconds: number | null;
   }> {
-    // 转码为可预览 mp4（编码级判定可直播则直接用，不再只看扩展名）
+    // Agent 工具链直接消费原始文件（ffmpeg 可读任意容器/编码，各工具自行转码输出），
+    // 这里只登记身份并读取时长，不做整片转码——否则每次发消息都会重编码整片视频。
     const preparedId = `prep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const needsTranscode = await this.shouldGeneratePreviewProxy(source.filePath, source.runId);
-    if (!needsTranscode) {
-      const duration = await this.getMediaDuration(source.filePath, source.runId);
-      return { preparedId, inputPath: source.filePath, durationSeconds: duration };
-    }
-    const outputPath = path.join(path.dirname(source.filePath), `${preparedId}.mp4`);
-    const res = await this.executeFfmpeg({
-      args: ['-i', source.filePath, '-c:v', 'libx264', '-preset', 'fast', '-c:a', 'aac', outputPath],
-      ...(source.runId ? { runId: source.runId } : {}),
-    });
-    if (!res.success) {
-      throw new Error(`转码失败: ${summarizeFfmpegError(res.stderr)}`);
-    }
-    const duration = await this.getMediaDuration(outputPath, source.runId);
-    return { preparedId, inputPath: outputPath, durationSeconds: duration };
+    const duration = await this.getMediaDuration(source.filePath, source.runId);
+    return { preparedId, inputPath: source.filePath, durationSeconds: duration };
   }
 
   async clipSegment(args: {
@@ -283,12 +243,13 @@ export class VideoService {
     const volume = args.originalClipVolume ?? 1;
     const res = await this.executeFfmpeg({
       args: [
-        '-i', args.inputPath,
+        // -ss 置于 -i 之前走快速定位，避免从头解码到切点
         '-ss', (args.startMs / 1000).toString(),
-        '-to', (args.endMs / 1000).toString(),
-        '-c:v', 'libx264', '-preset', 'fast',
+        '-i', args.inputPath,
+        '-t', ((args.endMs - args.startMs) / 1000).toString(),
+        '-c:v', 'libx264', '-preset', 'veryfast',
         '-c:a', 'aac',
-        '-af', `volume=${volume}`,
+        ...(volume !== 1 ? ['-af', `volume=${volume}`] : []),
         args.outputPath,
       ],
       ...(args.runId ? { runId: args.runId } : {}),

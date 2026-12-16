@@ -16,7 +16,7 @@ interface AnalysisProgressModalProps {
   progress: ReportProgress | null;
   estimate: string;
   error: string | null;
-  tokenUsage?: { promptTokens: number; completionTokens: number } | null;
+  tokenUsage?: { promptTokens: number; completionTokens: number; cachedPromptTokens?: number } | null;
   failedSegments?: ReportSegmentFailure[];
   snapshotAvailable?: boolean;
   onRetry: () => void;
@@ -123,7 +123,11 @@ export function AnalysisProgressModal({
 
       {tokenUsage && tokenUsage.promptTokens + tokenUsage.completionTokens > 0 && (
         <div className="analysis-estimate">
-          已消耗 tokens：输入 {tokenUsage.promptTokens.toLocaleString()} / 输出 {tokenUsage.completionTokens.toLocaleString()}（共 {(tokenUsage.promptTokens + tokenUsage.completionTokens).toLocaleString()}）
+          已消耗 tokens：输入 {tokenUsage.promptTokens.toLocaleString()}
+          {tokenUsage.cachedPromptTokens != null && tokenUsage.promptTokens > 0 && (
+            <>（缓存命中 {Math.round((tokenUsage.cachedPromptTokens / tokenUsage.promptTokens) * 100)}%）</>
+          )}
+          {' '}/ 输出 {tokenUsage.completionTokens.toLocaleString()}（共 {(tokenUsage.promptTokens + tokenUsage.completionTokens).toLocaleString()}）
         </div>
       )}
       {(status === 'generating' || status === 'queued') && estimate && <div className="analysis-estimate">预计剩余 {estimate}</div>}

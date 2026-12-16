@@ -12,6 +12,7 @@ const FALLBACK_DEFAULTS: Record<string, unknown> = {
   ensureAgentOutputDir: { absPath: '', error: FALLBACK_MSG },
   deleteAgentOutputDir: { success: false, error: FALLBACK_MSG },
   openInFinder: { success: false, error: FALLBACK_MSG },
+  registerLocalMedia: { url: '', error: FALLBACK_MSG },
   fsAccess: { exists: false, readable: false },
   clearAgentOutputs: { success: false },
   uploadToObjectStorage: { objectUrl: '', error: FALLBACK_MSG },

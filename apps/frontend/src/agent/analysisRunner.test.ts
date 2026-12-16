@@ -65,4 +65,45 @@ describe('AnalysisRunner', () => {
     await expect(newPromise).resolves.toBe('new');
     expect(succeeded).toEqual(['new']);
   });
+
+  it('排队中的 start 返回真实执行结果', async () => {
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const third = deferred<string>();
+    const runner = new AnalysisRunner<string>({
+      execute: ({ input }) => input.promise as Promise<string>,
+    });
+    const results = [
+      runner.start({ id: 'task-1', promise: first.promise }),
+      runner.start({ id: 'task-2', promise: second.promise }),
+      runner.start({ id: 'task-3', promise: third.promise }),
+    ];
+    first.resolve('one');
+    second.resolve('two');
+    third.resolve('three');
+    await expect(results[0]).resolves.toBe('one');
+    await expect(results[1]).resolves.toBe('two');
+    await expect(results[2]).resolves.toBe('three');
+  });
+
+  it('取消排队中的任务立即以取消错误结算且不再执行', async () => {
+    const first = deferred<string>();
+    const second = deferred<string>();
+    const queued = deferred<string>();
+    const started: string[] = [];
+    const runner = new AnalysisRunner<string>({
+      execute: ({ input }) => {
+        started.push(input.id);
+        return input.promise as Promise<string>;
+      },
+    });
+    runner.start({ id: 'task-1', promise: first.promise });
+    runner.start({ id: 'task-2', promise: second.promise });
+    const queuedPromise = runner.start({ id: 'task-3', promise: queued.promise });
+    runner.cancel('task-3');
+    await expect(queuedPromise).rejects.toBeInstanceOf(AnalysisCancelledError);
+    first.resolve('one');
+    second.resolve('two');
+    expect(started).toEqual(['task-1', 'task-2']);
+  });
 });

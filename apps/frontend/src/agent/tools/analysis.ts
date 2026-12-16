@@ -60,7 +60,8 @@ export function createAnalysisTools(deps: ToolRuntimeDeps): AgentTool[] {
       const sensitivity = clampNum(args, 'sensitivity', 0.3, 0, 1);
       const threshold = (1 - sensitivity).toFixed(4);
       const result = await window.viewPoint.ffmpegExecute({
-        args: ['-i', deps.videoPath, '-filter:v', `select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'],
+        // 先降到 320px 再做场景检测，高分辨率下可提速数倍
+        args: ['-i', deps.videoPath, '-filter:v', `scale=320:-2,select='gt(scene,${threshold})',showinfo`, '-f', 'null', '-'],
         ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const timestamps = extractSceneTimestamps(result.stderr);
@@ -101,7 +102,8 @@ export function createAnalysisTools(deps: ToolRuntimeDeps): AgentTool[] {
       const minDuration = num(args, 'minDurationSec', 0.5);
       const noise = num(args, 'noiseTolerance', -30);
       const result = await window.viewPoint.ffmpegExecute({
-        args: ['-i', deps.videoPath, '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
+        // -vn -sn 只解音频，跳过视频解码
+        args: ['-i', deps.videoPath, '-vn', '-sn', '-af', `silencedetect=noise=${noise}dB:d=${minDuration}`, '-f', 'null', '-'],
         ...(deps.runId ? { runId: deps.runId } : {}),
       });
       const segments = extractSilenceSegments(result.stderr);

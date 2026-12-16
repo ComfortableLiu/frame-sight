@@ -6,6 +6,7 @@ import { ModelConfigService } from './model-config.service.js';
 import { StorageService } from './storage.service.js';
 import { VoiceConfigService } from './voice-config.service.js';
 import { ReportCacheService } from './report-cache.service.js';
+import { localMediaUrl } from './local-media-protocol.js';
 import type { AgentScriptToolService } from './agent-script-tool.service.js';
 
 export interface IpcDeps {
@@ -73,6 +74,15 @@ export function registerAllIpcHandlers(deps: IpcDeps): void {
       return { success: !errorMsg, error: errorMsg || undefined };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // 把本地文件注册为 local-media:// 预览 URL（未配置对象存储时产物仍可预览）
+  ipcMain.handle('vp:registerLocalMedia', (_e, payload: { filePath: string; prefix?: string }) => {
+    try {
+      return { url: localMediaUrl(payload.prefix || 'agentout', payload.filePath) };
+    } catch (err) {
+      return { url: '', error: err instanceof Error ? err.message : String(err) };
     }
   });
 

@@ -65,15 +65,42 @@ describe('VideoService 停止', () => {
     expect(next).toMatchObject({ success: false, cancelled: true, exitCode: null });
   });
 
-  it('预处理把 runId 传给探测与时长读取', async () => {
+  it('预处理透传原始文件、只读时长，并把 runId 传给时长读取', async () => {
     const service = new VideoService();
-    const probe = vi.spyOn(service, 'shouldGeneratePreviewProxy').mockResolvedValue(false);
     const duration = vi.spyOn(service, 'getMediaDuration').mockResolvedValue(12);
 
-    await service.prepareSource({ filePath: '/tmp/source.mp4', runId: 'run-stop' });
+    const result = await service.prepareSource({ filePath: '/tmp/source.mp4', runId: 'run-stop' });
 
-    expect(probe).toHaveBeenCalledWith('/tmp/source.mp4', 'run-stop');
     expect(duration).toHaveBeenCalledWith('/tmp/source.mp4', 'run-stop');
+    expect(result.inputPath).toBe('/tmp/source.mp4');
+    expect(result.durationSeconds).toBe(12);
+    expect(result.preparedId).toBeTruthy();
+  });
+
+  it('裁剪用输入端 -ss 快速定位，避免从头解码到切点', async () => {
+    const service = new VideoService();
+    const execute = vi.spyOn(service, 'executeFfmpeg').mockResolvedValue({
+      success: true,
+      stdout: '',
+      stderr: '',
+      exitCode: 0,
+    });
+
+    await service.clipSegment({
+      inputPath: '/tmp/source.mp4',
+      startMs: 90_000,
+      endMs: 95_000,
+      outputPath: '/tmp/out.mp4',
+    });
+
+    const args = execute.mock.calls[0][0].args;
+    expect(args.indexOf('-ss')).toBeLessThan(args.indexOf('-i'));
+    // 输入端 -ss 后用 -t 时长而不是 -to 绝对时间
+    expect(args[args.indexOf('-ss') + 1]).toBe('90');
+    expect(args[args.indexOf('-i') + 2]).toBe('-t');
+    expect(args[args.indexOf('-t') + 1]).toBe('5');
+    // 默认音量不带 -af 滤镜
+    expect(args).not.toContain('-af');
   });
 
   it('裁剪和拼接把 runId 传给进程执行层', async () => {

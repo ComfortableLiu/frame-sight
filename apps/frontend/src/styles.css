@@ -512,6 +512,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-secondary);
@@ -519,6 +520,7 @@ button {
   border: none;
   cursor: pointer;
   padding: 4px 0;
+  text-align: left;
 }
 .todo-toggle:hover {
   color: var(--text-primary);
@@ -529,6 +531,23 @@ button {
   border-radius: 10px;
   background: var(--bg-raised);
   color: var(--text-muted);
+  flex-shrink: 0;
+}
+/* 面板收起时也常驻的“当前正在干什么”一行 */
+.todo-current {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.todo-current-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .todo-list {
@@ -1877,9 +1896,26 @@ select.form-field {
   font-size: 12px;
 }
 
-.agent-stage-bar .spinner {
+.agent-stage-bar .spinner,
+.todo-current .spinner {
   width: 12px;
   height: 12px;
+  flex-shrink: 0;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+/* token 用量 / 输出速度 / 缓存命中率 */
+.token-stats {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .agent-page .chat-empty {

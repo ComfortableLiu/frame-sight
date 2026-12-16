@@ -11,6 +11,7 @@ const api = {
   ensureAgentOutputDir: (payload: unknown) => ipcRenderer.invoke('vp:ensureAgentOutputDir', payload),
   deleteAgentOutputDir: (payload: unknown) => ipcRenderer.invoke('vp:deleteAgentOutputDir', payload),
   openInFinder: (payload: unknown) => ipcRenderer.invoke('vp:openInFinder', payload),
+  registerLocalMedia: (payload: unknown) => ipcRenderer.invoke('vp:registerLocalMedia', payload),
   fsAccess: (payload: unknown) => ipcRenderer.invoke('vp:fsAccess', payload),
   clearAgentOutputs: () => ipcRenderer.invoke('vp:clearAgentOutputs'),
 

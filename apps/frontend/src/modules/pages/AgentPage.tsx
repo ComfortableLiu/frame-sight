@@ -36,6 +36,7 @@ import { generateSrtWithRetry } from '../../agent/report.js';
 import { registerVideoForAnalysis } from '../../agent/analysisService.js';
 import { isAnalysisUsable, selectUsableAnalysisRecords, type VideoAnalysisRecord } from '../../store/analysisSlice.js';
 import { runStartupBench, loadSavedBench, type StartupBenchResult } from '../../agent/startupBench.js';
+import { createTokenUsageTracker, formatTokens, type TokenRunStats } from '../../agent/tokenUsage.js';
 import { useTheme } from '../../hooks/useTheme.js';
 import { useRouter, stepToRoute } from '../router/Router.js';
 import { MessageView, stageToLabel } from './agentPageHelpers.js';
@@ -79,6 +80,7 @@ function AgentPageContent(): JSX.Element {
   const [stage, setStage] = useState<AgentStage>({ kind: 'idle' });
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [todoExpanded, setTodoExpanded] = useState(false);
+  const [tokenStats, setTokenStats] = useState<TokenRunStats | null>(null);
   const [analysisModalOpen, setAnalysisModalOpen] = useState(false);
   const [reportViewerOpen, setReportViewerOpen] = useState(false);
   const [viewerDirPath, setViewerDirPath] = useState<string | null>(null);
@@ -435,6 +437,7 @@ function AgentPageContent(): JSX.Element {
     setSubmitting(true);
     setInput('');
     setTodos([]);
+    setTokenStats(null);
     setStage({ kind: 'classifying_intent' });
     lastStatusLabelRef.current = '';
     followBottomRef.current = true;
@@ -455,7 +458,8 @@ function AgentPageContent(): JSX.Element {
 
       const endpoint = resolveModelChatEndpoint(agentChatModelId, modelConfig);
       if (!endpoint) throw new Error('模型配置无效');
-      const caller = createLlmCaller(endpoint);
+      const tokenTracker = createTokenUsageTracker(setTokenStats);
+      const caller = tokenTracker.wrap(createLlmCaller(endpoint));
       const textRef = modelConfig.analysisModels?.text;
       const textEndpoint = (textRef ? resolveModelChatEndpoint(textRef, modelConfig) : null) ?? endpoint;
       const textCaller = createLlmCaller(textEndpoint);
@@ -583,6 +587,14 @@ function AgentPageContent(): JSX.Element {
 
   const stageLabel = useMemo(() => stageToLabel(stage), [stage]);
   const todoDone = todos.filter((item) => item.status === 'done').length;
+  const currentTodo = todos.find((item) => item.status === 'in_progress') ?? null;
+  /** 收起面板也始终可见的“当前正在干什么”一行 */
+  const activityText = useMemo(() => {
+    const parts: string[] = [];
+    if (stage.kind !== 'idle' && stageLabel) parts.push(stageLabel);
+    if (currentTodo) parts.push(currentTodo.description);
+    return parts.join(' · ');
+  }, [currentTodo, stage.kind, stageLabel]);
   const inputHint = !agentChatModelId
     ? '未配置 Agent 模型，发送时将引导你进入设置。'
     : !videoPath
@@ -638,6 +650,17 @@ function AgentPageContent(): JSX.Element {
               <span className="spinner" />
               <span>{stageLabel}</span>
               {todos.length > 0 && <span>{todoDone}/{todos.length} 已完成</span>}
+              {tokenStats && tokenStats.calls > 0 && (
+                <span
+                  className="token-stats"
+                  title={`累计 ${tokenStats.calls} 次请求：输入 ${tokenStats.promptTokens} / 输出 ${tokenStats.completionTokens} tokens${tokenStats.cacheHitRate != null ? `，缓存命中 ${Math.round(tokenStats.cacheHitRate * 100)}%` : ''}`}
+                >
+                  输入 {formatTokens(tokenStats.promptTokens)}
+                  {tokenStats.cacheHitRate != null && `（缓存 ${Math.round(tokenStats.cacheHitRate * 100)}%）`}
+                  {' · '}输出 {formatTokens(tokenStats.completionTokens)}
+                  {' · '}{Math.round(tokenStats.outputTokensPerSec)} tok/s
+                </span>
+              )}
             </div>
           )}
 
@@ -699,6 +722,12 @@ function AgentPageContent(): JSX.Element {
                 <span>{todoExpanded ? '▾' : '▸'}</span>
                 执行计划
                 <span className="todo-count">{todoDone}/{todos.length}</span>
+                {activityText && (
+                  <span className="todo-current" title={activityText}>
+                    {stage.kind !== 'idle' && <span className="spinner" aria-hidden="true" />}
+                    <span className="todo-current-text">{activityText}</span>
+                  </span>
+                )}
               </button>
               {todoExpanded && (
                 <ul className="todo-list" id="agent-todo-list">

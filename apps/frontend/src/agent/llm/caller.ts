@@ -155,11 +155,27 @@ function buildAnthropicBody(endpoint: LlmEndpoint, messages: LlmMessage[], optio
   };
 }
 
-function reportAnthropicUsage(usage: { input_tokens?: number; output_tokens?: number }, options?: LlmCallOptions): void {
-  const promptTokens = usage.input_tokens ?? 0;
+function reportAnthropicUsage(
+  usage: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
+  },
+  options?: LlmCallOptions,
+): void {
+  // Anthropic 的 input_tokens 不含缓存部分，计入后才是完整提示占用
+  const cacheRead = usage.cache_read_input_tokens ?? 0;
+  const cacheWrite = usage.cache_creation_input_tokens ?? 0;
+  const promptTokens = (usage.input_tokens ?? 0) + cacheRead + cacheWrite;
   const completionTokens = usage.output_tokens ?? 0;
   if (options?.onUsage && (promptTokens > 0 || completionTokens > 0)) {
-    options.onUsage({ promptTokens, completionTokens, totalTokens: promptTokens + completionTokens });
+    options.onUsage({
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      cachedPromptTokens: usage.cache_read_input_tokens != null ? cacheRead : undefined,
+    });
   }
 }
 
@@ -217,8 +233,12 @@ async function parseAnthropicStream(res: Response, options?: LlmCallOptions): Pr
   const decoder = new TextDecoder();
   let buffer = '';
   let accumulated = '';
-  let promptTokens = 0;
-  let completionTokens = 0;
+  let startUsage: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
+  } = {};
 
   try {
     while (true) {
@@ -238,14 +258,13 @@ async function parseAnthropicStream(res: Response, options?: LlmCallOptions): Pr
             throw new Error(chunk.error?.message || 'Anthropic 流式请求失败');
           }
           if (chunk.type === 'message_start') {
-            promptTokens = chunk.message?.usage?.input_tokens ?? 0;
-            completionTokens = chunk.message?.usage?.output_tokens ?? 0;
-            reportAnthropicUsage({ input_tokens: promptTokens, output_tokens: completionTokens }, options);
+            startUsage = chunk.message?.usage ?? {};
+            reportAnthropicUsage(startUsage, options);
             continue;
           }
           if (chunk.type === 'message_delta') {
-            completionTokens = chunk.usage?.output_tokens ?? completionTokens;
-            reportAnthropicUsage({ input_tokens: promptTokens, output_tokens: completionTokens }, options);
+            const outputTokens = chunk.usage?.output_tokens ?? startUsage.output_tokens;
+            reportAnthropicUsage({ ...startUsage, output_tokens: outputTokens }, options);
             continue;
           }
           if (chunk.type === 'content_block_delta' && chunk.delta?.type === 'text_delta' && typeof chunk.delta.text === 'string') {
@@ -287,12 +306,16 @@ function joinUrl(base: string, suffix: string): string {
 
 function reportUsage(usage: unknown, options?: LlmCallOptions): void {
   if (!usage || typeof usage !== 'object' || !options?.onUsage) return;
-  const u = usage as Record<string, number>;
-  const promptTokens = u.prompt_tokens ?? u.promptTokens ?? 0;
-  const completionTokens = u.completion_tokens ?? u.completionTokens ?? 0;
-  const totalTokens = u.total_tokens ?? u.totalTokens ?? promptTokens + completionTokens;
+  const u = usage as Record<string, unknown>;
+  const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  const promptTokens = num(u.prompt_tokens) ?? num(u.promptTokens) ?? 0;
+  const completionTokens = num(u.completion_tokens) ?? num(u.completionTokens) ?? 0;
+  const totalTokens = num(u.total_tokens) ?? num(u.totalTokens) ?? promptTokens + completionTokens;
+  // 缓存命中：OpenAI prompt_tokens_details.cached_tokens / DeepSeek prompt_cache_hit_tokens
+  const details = u.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
+  const cachedPromptTokens = num(details?.cached_tokens) ?? num(u.prompt_cache_hit_tokens) ?? num(u.cached_tokens);
   if (promptTokens > 0 || totalTokens > 0) {
-    options.onUsage({ promptTokens, completionTokens, totalTokens } satisfies LlmUsage);
+    options.onUsage({ promptTokens, completionTokens, totalTokens, cachedPromptTokens } satisfies LlmUsage);
   }
 }
 

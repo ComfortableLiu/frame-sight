@@ -107,6 +107,7 @@ export interface ViewPointApi {
   ensureAgentOutputDir: (payload: { dirName: string }) => Promise<{ absPath: string }>;
   deleteAgentOutputDir: (payload: { absPath: string }) => Promise<{ success: boolean; error?: string }>;
   openInFinder: (payload: { dirPath: string }) => Promise<void>;
+  registerLocalMedia: (payload: { filePath: string; prefix?: string }) => Promise<{ url: string; error?: string }>;
   fsAccess: (payload: { filePath: string }) => Promise<{ exists: boolean; readable: boolean }>;
   clearAgentOutputs: () => Promise<{ success: boolean }>;
 

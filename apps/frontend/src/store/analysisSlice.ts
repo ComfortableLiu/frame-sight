@@ -12,7 +12,7 @@ export interface VideoAnalysisRecord {
   status: VideoAnalysisStatus;
   progress: ReportProgress | null;
   estimate?: string;
-  tokenUsage?: { promptTokens: number; completionTokens: number } | null;
+  tokenUsage?: { promptTokens: number; completionTokens: number; cachedPromptTokens?: number } | null;
   error: string | null;
   failures?: ReportSegmentFailure[];
   createdAt: number;
